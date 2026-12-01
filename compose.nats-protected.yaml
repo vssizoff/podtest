@@ -1,0 +1,14 @@
+# Optional on prepared hosts; preserves the base Compose NATS data volume.
+services:
+  nats:
+    command: [-c, /etc/podtest-nats/nats.conf]
+    volumes:
+      - ${PODTEST_NATS_SITE_DIR:?set PODTEST_NATS_SITE_DIR}/broker:/etc/podtest-nats:ro,Z
+  backend-worker:
+    environment:
+      NATS_URL: tls://nats:4222
+      PODTEST_NATS_PROFILE: protected
+      PODTEST_NATS_CA: /run/podtest-nats/ca.crt
+      PODTEST_NATS_PUBLISHER_SEED: /run/podtest-nats/publisher.seed
+    volumes:
+      - ${PODTEST_NATS_SITE_DIR:?set PODTEST_NATS_SITE_DIR}/publisher:/run/podtest-nats:ro,Z

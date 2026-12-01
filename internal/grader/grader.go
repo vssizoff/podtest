@@ -224,9 +224,9 @@ func (m Manager) Submit(ctx context.Context, run, token string, p ScorePayload) 
 		seen[s.ParticipantID] = true
 	}
 	return db.Tx(ctx, m.Pool, func(tx pgx.Tx) error {
-		var status string
+		var status, mode, contest, cp, actor string
 		h := sha256.Sum256([]byte(token))
-		if err := tx.QueryRow(ctx, `SELECT status FROM grader_runs WHERE id=$1 AND capability_hash=$2 AND capability_expires_at>clock_timestamp() FOR UPDATE`, run, h[:]).Scan(&status); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT status,mode,contest_id,contest_problem_id,coalesce(trigger_actor::text,'') FROM grader_runs WHERE id=$1 AND capability_hash=$2 AND capability_expires_at>clock_timestamp() FOR UPDATE`, run, h[:]).Scan(&status, &mode, &contest, &cp, &actor); err != nil {
 			return err
 		}
 		if status != "pending" && status != "running" {
@@ -243,6 +243,10 @@ func (m Manager) Submit(ctx context.Context, run, token string, p ScorePayload) 
 			if _, err := tx.Exec(ctx, `INSERT INTO grader_scores(grader_run_id,participant_id,contest_problem_id,score,metadata) VALUES($1,$2,$3,$4::numeric,$5)`, run, s.ParticipantID, out.ProblemID, s.Value, meta); err != nil {
 				return err
 			}
+		}
+		if mode == "publish" {
+			_, err := publishTx(ctx, tx, actor, run, contest, cp)
+			return err
 		}
 		return nil
 	})
@@ -268,35 +272,43 @@ func validJSON(v any) bool {
 func (m Manager) Publish(ctx context.Context, actor, run string) (string, error) {
 	var publication string
 	err := db.Tx(ctx, m.Pool, func(tx pgx.Tx) error {
-		var contest, cp, status, mode string
-		if err := tx.QueryRow(ctx, `SELECT contest_id,contest_problem_id,status,mode FROM grader_runs WHERE id=$1 FOR UPDATE`, run).Scan(&contest, &cp, &status, &mode); err != nil {
+		var contest, cp, status string
+		if err := tx.QueryRow(ctx, `SELECT contest_id,contest_problem_id,status FROM grader_runs WHERE id=$1 FOR UPDATE`, run).Scan(&contest, &cp, &status); err != nil {
 			return err
 		}
 		if status != "completed" {
 			return ErrInvalid
 		}
-		if err := tx.QueryRow(ctx, `SELECT id FROM score_publications WHERE grader_run_id=$1`, run).Scan(&publication); err == nil {
-			return nil
-		} else if !errors.Is(err, pgx.ErrNoRows) {
-			return err
-		}
-		publication = uuid.NewString()
-		if _, err := tx.Exec(ctx, `INSERT INTO score_publications(id,contest_id,grader_run_id,created_by) VALUES($1,$2,$3,NULLIF($4,'')::uuid)`, publication, contest, run, actor); err != nil {
-			return err
-		}
-		var current *string
-		if err := tx.QueryRow(ctx, `SELECT current_score_publication_id FROM contests WHERE id=$1 FOR UPDATE`, contest).Scan(&current); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO score_publication_values(publication_id,participant_id,contest_problem_id,score) SELECT $1::uuid,participant_id,contest_problem_id,score FROM score_publication_values WHERE publication_id=$3 AND contest_problem_id<>$4 UNION ALL SELECT $1::uuid,participant_id,contest_problem_id,score FROM grader_scores WHERE grader_run_id=$2`, publication, run, current, cp); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `UPDATE contests SET current_score_publication_id=$1 WHERE id=$2`, publication, contest); err != nil {
-			return err
-		}
-		return db.Audit(ctx, tx, actor, "grader.publish", run)
+		var err error
+		publication, err = publishTx(ctx, tx, actor, run, contest, cp)
+		return err
 	})
 	return publication, err
+}
+
+// The caller holds the grader run lock. Serialize snapshot changes on the contest.
+func publishTx(ctx context.Context, tx pgx.Tx, actor, run, contest, cp string) (string, error) {
+	var publication string
+	if err := tx.QueryRow(ctx, `SELECT id FROM score_publications WHERE grader_run_id=$1`, run).Scan(&publication); err == nil {
+		return publication, nil
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return "", err
+	}
+	var current *string
+	if err := tx.QueryRow(ctx, `SELECT current_score_publication_id FROM contests WHERE id=$1 FOR UPDATE`, contest).Scan(&current); err != nil {
+		return "", err
+	}
+	publication = uuid.NewString()
+	if _, err := tx.Exec(ctx, `INSERT INTO score_publications(id,contest_id,grader_run_id,created_by) VALUES($1,$2,$3,NULLIF($4,'')::uuid)`, publication, contest, run, actor); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO score_publication_values(publication_id,participant_id,contest_problem_id,score) SELECT $1::uuid,participant_id,contest_problem_id,score FROM score_publication_values WHERE publication_id=$3 AND contest_problem_id<>$4 UNION ALL SELECT $1::uuid,participant_id,contest_problem_id,score FROM grader_scores WHERE grader_run_id=$2`, publication, run, current, cp); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE contests SET current_score_publication_id=$1 WHERE id=$2`, publication, contest); err != nil {
+		return "", err
+	}
+	return publication, db.Audit(ctx, tx, actor, "grader.publish", run)
 }
 func (m Manager) CheckSnapshotAllowed(ctx context.Context, run, participant, submission, attempt string) error {
 	var allowed bool

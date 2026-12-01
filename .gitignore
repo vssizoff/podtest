@@ -5,3 +5,4 @@ frontend/dist/
 /bin/
 *.test
 /testProblems/
+/deploy/ansible/site/

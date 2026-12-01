@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"podtest/internal/contestlimit"
 )
 
 var ErrDenied = errors.New("scoreboard unavailable")
@@ -41,8 +42,13 @@ type Board struct {
 type rawScore struct{ Participant, Problem, Value string }
 
 func (m Manager) Get(ctx context.Context, user, contest string, manager bool) (Board, error) {
+	tx, err := m.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return Board{}, err
+	}
+	defer tx.Rollback(ctx)
 	var visibility string
-	err := m.Pool.QueryRow(ctx, `SELECT coalesce(s.scoreboard_visibility,'private') FROM contests c LEFT JOIN contest_settings s ON s.contest_id=c.id WHERE c.id=$1 AND c.archived_at IS NULL`, contest).Scan(&visibility)
+	err = tx.QueryRow(ctx, `SELECT coalesce(s.scoreboard_visibility,'private') FROM contests c LEFT JOIN contest_settings s ON s.contest_id=c.id WHERE c.id=$1 AND c.archived_at IS NULL`, contest).Scan(&visibility)
 	if err != nil {
 		return Board{}, err
 	}
@@ -50,7 +56,7 @@ func (m Manager) Get(ctx context.Context, user, contest string, manager bool) (B
 		return Board{}, ErrDenied
 	}
 	board := Board{ContestID: contest, Problems: []Problem{}, Participants: []Participant{}, Rows: []Row{}, CalculatedAt: time.Now().UTC()}
-	rows, err := m.Pool.Query(ctx, `SELECT cp.id,p.title,cp.position,cp.max_score::text FROM contest_problems cp JOIN problems p ON p.id=cp.problem_id WHERE cp.contest_id=$1 AND cp.detached_at IS NULL ORDER BY cp.position,cp.id LIMIT 250`, contest)
+	rows, err := tx.Query(ctx, `SELECT cp.id,p.title,cp.position,cp.max_score::text FROM contest_problems cp JOIN problems p ON p.id=cp.problem_id WHERE cp.contest_id=$1 AND cp.detached_at IS NULL ORDER BY cp.position,cp.id LIMIT $2`, contest, contestlimit.Problems+1)
 	if err != nil {
 		return board, err
 	}
@@ -58,7 +64,10 @@ func (m Manager) Get(ctx context.Context, user, contest string, manager bool) (B
 	if err != nil {
 		return board, err
 	}
-	rows, err = m.Pool.Query(ctx, `SELECT p.id,p.user_id,u.display_name FROM contest_participants p JOIN users u ON u.id=p.user_id WHERE p.contest_id=$1 AND p.status='active' ORDER BY p.id LIMIT 5000`, contest)
+	if len(board.Problems) > contestlimit.Problems {
+		return Board{}, contestlimit.ErrScoreboard
+	}
+	rows, err = tx.Query(ctx, `SELECT p.id,p.user_id,u.display_name FROM contest_participants p JOIN users u ON u.id=p.user_id WHERE p.contest_id=$1 AND p.status='active' ORDER BY p.id LIMIT $2`, contest, contestlimit.Participants+1)
 	if err != nil {
 		return board, err
 	}
@@ -66,7 +75,13 @@ func (m Manager) Get(ctx context.Context, user, contest string, manager bool) (B
 	if err != nil {
 		return board, err
 	}
-	rows, err = m.Pool.Query(ctx, `SELECT v.participant_id,v.contest_problem_id,v.score::text FROM score_publication_values v JOIN contests c ON c.current_score_publication_id=v.publication_id WHERE c.id=$1 ORDER BY v.participant_id,v.contest_problem_id`, contest)
+	if len(board.Participants) > contestlimit.Participants {
+		return Board{}, contestlimit.ErrScoreboard
+	}
+	rows, err = tx.Query(ctx, `SELECT v.participant_id,v.contest_problem_id,v.score::text FROM score_publication_values v JOIN contests c ON c.current_score_publication_id=v.publication_id
+		JOIN contest_participants p ON p.id=v.participant_id AND p.status='active'
+		JOIN contest_problems cp ON cp.id=v.contest_problem_id AND cp.detached_at IS NULL
+		WHERE c.id=$1 ORDER BY v.participant_id,v.contest_problem_id`, contest)
 	if err != nil {
 		return board, err
 	}
@@ -81,13 +96,16 @@ func (m Manager) Get(ctx context.Context, user, contest string, manager bool) (B
 		}
 		byParticipant[s.Participant][s.Problem] = s.Value
 	}
-	rows, err = m.Pool.Query(ctx, `SELECT p.id,cp.id,coalesce(max(a.base_score),0)::text FROM contest_participants p CROSS JOIN contest_problems cp JOIN problem_revisions r ON r.id=cp.problem_revision_id LEFT JOIN submissions s ON s.participant_id=p.id AND s.contest_problem_id=cp.id LEFT JOIN LATERAL (SELECT status,base_score FROM judging_attempts WHERE submission_id=s.id ORDER BY attempt_number DESC LIMIT 1) a ON a.status='finished' WHERE p.contest_id=$1 AND p.status='active' AND cp.contest_id=$1 AND cp.detached_at IS NULL AND r.grader_mode IS NULL GROUP BY p.id,cp.id ORDER BY p.id,cp.id`, contest)
+	rows, err = tx.Query(ctx, `SELECT p.id,cp.id,coalesce(max(a.base_score),0)::text FROM contest_participants p CROSS JOIN contest_problems cp JOIN problem_revisions r ON r.id=cp.problem_revision_id LEFT JOIN submissions s ON s.participant_id=p.id AND s.contest_problem_id=cp.id LEFT JOIN LATERAL (SELECT status,base_score FROM judging_attempts WHERE submission_id=s.id ORDER BY attempt_number DESC LIMIT 1) a ON a.status='finished' WHERE p.contest_id=$1 AND p.status='active' AND cp.contest_id=$1 AND cp.detached_at IS NULL AND r.grader_mode IS NULL GROUP BY p.id,cp.id ORDER BY p.id,cp.id`, contest)
 	if err != nil {
 		return board, err
 	}
 	defaults, err := pgx.CollectRows(rows, pgx.RowToStructByPos[rawScore])
 	if err != nil {
 		return board, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Board{}, err
 	}
 	for _, s := range defaults {
 		if byParticipant[s.Participant] == nil {

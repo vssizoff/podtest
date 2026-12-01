@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"podtest/internal/authorization"
+	"podtest/internal/contestlimit"
 	"podtest/internal/db"
 )
 
@@ -153,6 +154,9 @@ func (m Manager) Register(ctx context.Context, actor, contest, user string, self
 		}
 		if self && !(open && registration) {
 			return ErrDenied
+		}
+		if err := contestlimit.CheckActivation(ctx, tx, contest, user); err != nil {
+			return err
 		}
 		if _, err = tx.Exec(ctx, `INSERT INTO contest_participants(contest_id,user_id) VALUES($1,$2) ON CONFLICT(contest_id,user_id) DO UPDATE SET status='active'`, contest, user); err != nil {
 			return err

@@ -494,6 +494,48 @@ func (a *api) attachMaterial(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(204)
 }
+
+func (a *api) changeMaterialRevision(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		RevisionID string `json:"material_revision_id"`
+	}
+	if !decode(w, r, &in) {
+		return
+	}
+	ctx, contest, id := r.Context(), chi.URLParam(r, "id"), chi.URLParam(r, "materialId")
+	if !uuidRE.MatchString(in.RevisionID) {
+		a.failure(w, r, material.ErrInvalid)
+		return
+	}
+	if !a.canChangeMaterialAttachment(w, r, contest, id) {
+		return
+	}
+	if err := a.materialManager().ChangeRevision(ctx, contest, id, in.RevisionID); err != nil {
+		a.failure(w, r, err)
+		return
+	}
+	w.WriteHeader(204)
+}
+
+func (a *api) changeMaterialSettings(w http.ResponseWriter, r *http.Request) {
+	var in material.AttachmentSettings
+	if !decode(w, r, &in) {
+		return
+	}
+	contest, id := chi.URLParam(r, "id"), chi.URLParam(r, "materialId")
+	if !a.canChangeMaterialAttachment(w, r, contest, id) {
+		return
+	}
+	if err := a.materialManager().ChangeAttachmentSettings(r.Context(), contest, id, in); err != nil {
+		a.failure(w, r, err)
+		return
+	}
+	w.WriteHeader(204)
+}
+
+func (a *api) canChangeMaterialAttachment(w http.ResponseWriter, r *http.Request, contest, id string) bool {
+	return a.requireObject(w, r, "can_manage", "contest", contest) && a.requireObject(w, r, "can_view", "material", id)
+}
 func (a *api) contestMaterials(w http.ResponseWriter, r *http.Request) {
 	if err := a.catalog.Require(r.Context(), a.principalID(r), "can_view", "contest", chi.URLParam(r, "id")); err != nil {
 		a.failure(w, r, err)

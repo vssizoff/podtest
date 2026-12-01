@@ -1,0 +1,16 @@
+[Unit]
+Description=Podtest Invoker (%i)
+Requires=podman.socket
+Wants=network-online.target
+After=network-online.target podman.socket
+
+[Service]
+EnvironmentFile=%h/.config/podtest/%i/invoker.env
+ExecStart=%h/.local/bin/podtest-invoker serve-%i %h/.config/podtest/%i/invoker.json
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=120
+UMask=0077
+
+[Install]
+WantedBy=default.target

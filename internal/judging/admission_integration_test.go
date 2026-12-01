@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"net"
 	"os"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nats-io/nats.go"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/peer"
@@ -118,10 +120,14 @@ func TestExecutionAdmission(t *testing.T) {
 			if status != "queued" {
 				t.Fatalf("ready attempt has status %q", status)
 			}
-			publisher := &recordingPublisher{}
-			must(dispatch(ctx, pool, publisher))
-			if publisher.calls != 1 {
-				t.Fatalf("expected one job to be dispatched, got %d", publisher.calls)
+			if endpoint := os.Getenv("PODTEST_PUBLISH_TEST_NATS_URL"); endpoint != "" {
+				checkPublicationRestart(t, ctx, pool, endpoint, ready)
+			} else {
+				publisher := &recordingPublisher{}
+				must(dispatch(ctx, pool, publisher))
+				if publisher.calls != 1 {
+					t.Fatalf("expected one job to be dispatched, got %d", publisher.calls)
+				}
 			}
 			var published bool
 			must(pool.QueryRow(ctx, `SELECT published_at IS NOT NULL FROM outbox_events WHERE dedup_key=$1`, ready).Scan(&published))
@@ -138,6 +144,122 @@ func TestExecutionAdmission(t *testing.T) {
 		JOIN judging_events e ON e.attempt_id=j.id WHERE j.id=$1`, legacyAttempt).Scan(&closed))
 	if !closed {
 		t.Fatal("legacy attempt was not closed with a testing error")
+	}
+	checkLeaseRecoveryWithoutBroker(t, ctx, pool, legacySubmission, contest, user)
+}
+
+func checkLeaseRecoveryWithoutBroker(t *testing.T, ctx context.Context, pool *pgxpool.Pool, submission, contest, actor string) {
+	t.Helper()
+	// Leave TCP open but never speak NATS, simulating a stalled connection.
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	var attempt string
+	err = db.Tx(ctx, pool, func(tx pgx.Tx) error {
+		var participant, revision string
+		if err := tx.QueryRow(ctx, `SELECT participant_id,problem_revision_id FROM submissions WHERE id=$1`, submission).Scan(&participant, &revision); err != nil {
+			return err
+		}
+		attempt, err = createAttempt(ctx, tx, submission, contest, participant, revision, "1", actor, "lease_recovery", nil)
+		if err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE judging_attempts SET status='assigned',lease_until=clock_timestamp()-interval '1 second' WHERE id=$1`, attempt)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workerCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	t.Setenv("JUDGING_NO_INVOKER", "false")
+	go func() { done <- RunWorker(workerCtx, pool, "nats://"+listener.Addr().String()) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("worker shutdown: %v", err)
+		}
+	}()
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var status string
+		if err := pool.QueryRow(ctx, `SELECT status FROM judging_attempts WHERE id=$1`, attempt).Scan(&status); err != nil {
+			t.Fatal(err)
+		}
+		if status == "recovery" {
+			return
+		}
+		select {
+		case <-deadline.C:
+			t.Fatal("lease recovery waited for the unavailable broker")
+		case <-ticker.C:
+		}
+	}
+}
+
+func checkPublicationRestart(t *testing.T, ctx context.Context, pool *pgxpool.Pool, endpoint, attempt string) {
+	t.Helper()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	nc, err := nats.Connect(endpoint)
+	must(err)
+	defer nc.Close()
+	js, err := nc.JetStream()
+	must(err)
+	must(provisionStandardQueue(ctx, js))
+	type brokerState struct{ messages, last uint64 }
+	state := func() brokerState {
+		s, err := js.StreamInfo(jobStream, nats.Context(ctx))
+		must(err)
+		return brokerState{s.State.Msgs, s.State.LastSeq}
+	}
+	before := state()
+	first, err := reservePublication(ctx, pool)
+	must(err)
+	if first.dedup != attempt {
+		t.Fatalf("reserved %s rather than %s", first.dedup, attempt)
+	}
+	if _, err := reservePublication(ctx, pool); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("another publisher took a live reservation: %v", err)
+	}
+	expire := func() {
+		_, err := pool.Exec(ctx, `UPDATE outbox_events SET publish_reserved_until=clock_timestamp()-interval '1 second' WHERE id=$1`, first.id)
+		must(err)
+	}
+	// Process disappears before send. A new owner can send after expiry.
+	expire()
+	second, err := reservePublication(ctx, pool)
+	must(err)
+	if second.token == first.token || second.dedup != first.dedup {
+		t.Fatal("reclaim must change owner, not message ID")
+	}
+	ack, err := js.Publish(second.topic, second.data, nats.MsgId(second.dedup), nats.Context(ctx))
+	must(err)
+	if ack.Duplicate {
+		t.Fatal("first actual publication was a duplicate")
+	}
+	// Process disappears after PubAck. A stale owner cannot confirm; retry
+	// sends the same message ID and confirms the existing broker message.
+	expire()
+	must(confirmPublication(ctx, pool, second))
+	var published bool
+	must(pool.QueryRow(ctx, `SELECT published_at IS NOT NULL FROM outbox_events WHERE id=$1`, first.id).Scan(&published))
+	if published {
+		t.Fatal("expired owner confirmed publication")
+	}
+	must(publishJob(ctx, pool, js))
+	must(publishJob(ctx, pool, js)) // Already confirmed: no further send.
+	if after := state(); after.messages != before.messages+1 || after.last != before.last+1 {
+		t.Fatalf("broker state changed more than once: before=%+v after=%+v", before, after)
 	}
 }
 

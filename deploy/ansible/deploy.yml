@@ -1,0 +1,258 @@
+---
+# Run as the dedicated rootless account, after host/PKI provisioning and backup.
+- name: Verify the approved pair bundle before touching any deployment host
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Verify full SHAs, files and OCI manifests
+      ansible.builtin.command:
+        argv: [python3, '{{ playbook_dir }}/../release/manifest.py', verify, '{{ release_dir }}', '{{ podtest_revision }}', '{{ invoker_revision }}']
+      register: verified_bundle
+      changed_when: false
+    - name: Require a passing acceptance report for this bundle
+      ansible.builtin.command:
+        argv: [python3, '{{ playbook_dir }}/../release/check-acceptance.py', '{{ release_dir }}/acceptance.jsonl']
+      changed_when: false
+    - ansible.builtin.set_fact:
+        release_manifest: "{{ verified_bundle.stdout | from_json }}"
+    - name: Verify selected execution images for every host
+      ansible.builtin.assert:
+        that:
+          - (hostvars[item].invoker_images | default([])) | difference(release_manifest.execution_images) | length == 0
+          - (hostvars[item].invoker_images | default([])) | length > 0
+      loop: "{{ groups.podtest_invokers | default([]) }}"
+
+- name: Stage the verified release and Compose images
+  hosts: podtest_stack
+  gather_facts: true
+  any_errors_fatal: true
+  vars:
+    cfg: "{{ ansible_facts.env.HOME }}/.config/podtest"
+    checkout: "{{ ansible_facts.env.HOME }}/podtest"
+    units: "{{ ansible_facts.env.HOME }}/.config/systemd/user"
+  tasks:
+    - name: Confirm maintenance window
+      ansible.builtin.assert:
+        that:
+          - maintenance_confirmed | default(false) | bool
+          - hostvars.localhost.release_manifest is defined
+          - hostvars.localhost.release_manifest.podtest_sha == podtest_revision
+          - hostvars.localhost.release_manifest.invoker_sha == invoker_revision
+          - podtest_revision is match('^[0-9a-f]{40}$')
+    - name: Prepare deployment directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: '0700'
+      loop: ["{{ cfg }}", "{{ cfg }}/minio", "{{ units }}", "{{ ansible_facts.env.HOME }}/.local/bin"]
+    - name: Check out pinned Podtest source
+      ansible.builtin.git:
+        repo: "{{ podtest_repo }}"
+        dest: "{{ checkout }}"
+        version: "{{ podtest_revision }}"
+        force: false
+    - name: Install site-specific stack config
+      ansible.builtin.copy:
+        src: "{{ site_dir }}/{{ inventory_hostname }}/{{ item }}"
+        dest: "{{ cfg }}/{{ item }}"
+        mode: '0600'
+      loop: [stack.env, ca.crt, artifacts.env, backend.crt, backend.key, minio/public.crt, minio/private.key]
+      no_log: true
+    - name: Install systemd units
+      ansible.builtin.copy:
+        src: "{{ release_dir }}/{{ item }}"
+        dest: "{{ units }}/{{ item }}"
+        mode: '0644'
+      loop: [podtest-stack.service, podtest-artifacts.service, podtest-grader.service]
+    - name: Stage verified OCI archives
+      ansible.builtin.copy:
+        src: "{{ release_dir }}/{{ item }}.oci.tar"
+        dest: "{{ cfg }}/{{ item }}-{{ podtest_revision }}.oci.tar"
+        mode: '0600'
+      loop: [backend, nginx]
+    - name: Load Compose images from the verified release
+      ansible.builtin.command:
+        argv: [podman, load, -i, '{{ cfg }}/{{ item }}-{{ podtest_revision }}.oci.tar']
+      loop: [backend, nginx]
+    - name: Verify loaded image ID and manifest digest
+      ansible.builtin.command:
+        argv: [podman, image, inspect, '{{ hostvars.localhost.release_manifest.compose_images[item].tag }}']
+      loop: [backend, nginx]
+      register: loaded_images
+      changed_when: false
+    - ansible.builtin.assert:
+        that:
+          - ((item.stdout | from_json | first).Id | regex_replace('^sha256:', '')) == (hostvars.localhost.release_manifest.compose_images[item.item].id | regex_replace('^sha256:', ''))
+          - (item.stdout | from_json | first).Digest == hostvars.localhost.release_manifest.compose_images[item.item].digest
+      loop: '{{ loaded_images.results }}'
+      loop_control:
+        label: '{{ item.item }}'
+    - name: Select verified Compose images for this release
+      ansible.builtin.copy:
+        dest: '{{ cfg }}/release.env'
+        mode: '0600'
+        content: |
+          PODTEST_COMPOSE_EXTRA_ARGS=-f compose.release.yaml
+          PODTEST_BACKEND_IMAGE={{ hostvars.localhost.release_manifest.compose_images.backend.tag }}
+          PODTEST_NGINX_IMAGE={{ hostvars.localhost.release_manifest.compose_images.nginx.tag }}
+
+- name: Deploy Backend, control and optional Grader
+  hosts: podtest_stack
+  gather_facts: true
+  any_errors_fatal: true
+  vars:
+    home: "{{ ansible_facts.env.HOME }}"
+  environment:
+    XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts.user_uid }}"
+    DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ ansible_facts.user_uid }}/bus"
+  tasks:
+    - ansible.builtin.assert:
+        that:
+          - hostvars.localhost.release_manifest is defined
+          - hostvars.localhost.release_manifest.podtest_sha == podtest_revision
+          - hostvars.localhost.release_manifest.invoker_sha == invoker_revision
+    - name: Stop host services during migration
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        scope: user
+        daemon_reload: true
+        state: stopped
+      loop: [podtest-grader.service, podtest-artifacts.service]
+    - name: Install matching Backend binary
+      ansible.builtin.copy:
+        src: "{{ release_dir }}/backend"
+        dest: "{{ home }}/.local/bin/backend"
+        mode: '0755'
+    - name: Start or restart Compose and apply migrations
+      ansible.builtin.systemd_service:
+        name: podtest-stack.service
+        scope: user
+        daemon_reload: true
+        enabled: true
+        state: restarted
+    - name: Verify API readiness
+      ansible.builtin.uri:
+        url: "{{ podtest_ready_url }}"
+        status_code: 200
+      register: ready
+      until: ready.status | default(0) == 200
+      retries: 20
+      delay: 3
+    - name: Verify MinIO readiness and TLS trust from the host
+      ansible.builtin.uri:
+        url: https://127.0.0.1:19000/minio/health/ready
+        ca_path: "{{ home }}/.config/podtest/ca.crt"
+        status_code: 200
+      register: minio_ready
+      until: minio_ready.status | default(0) == 200
+      retries: 10
+      delay: 3
+    - name: Start artifact control
+      ansible.builtin.systemd_service:
+        name: podtest-artifacts.service
+        scope: user
+        enabled: true
+        state: started
+    - name: Check that artifact control is listening
+      ansible.builtin.wait_for:
+        host: "{{ podtest_control_probe_host | default('127.0.0.1') }}"
+        port: "{{ podtest_control_probe_port | default(17443) }}"
+        timeout: 30
+    - name: Set up optional Grader
+      when: podtest_grader | default(false) | bool
+      block:
+        - ansible.builtin.systemd_service:
+            name: podman.socket
+            scope: user
+            enabled: true
+            state: started
+        - ansible.builtin.copy:
+            src: "{{ site_dir }}/{{ inventory_hostname }}/grader.env"
+            dest: "{{ home }}/.config/podtest/grader.env"
+            mode: '0600'
+          no_log: true
+        - ansible.builtin.systemd_service:
+            name: podtest-grader.service
+            scope: user
+            enabled: true
+            state: started
+    - name: Disable Grader when not configured
+      when: not (podtest_grader | default(false) | bool)
+      ansible.builtin.systemd_service:
+        name: podtest-grader.service
+        scope: user
+        enabled: false
+        state: stopped
+
+- name: Deploy Standard and Lua Invokers
+  hosts: podtest_invokers
+  gather_facts: true
+  serial: 1
+  any_errors_fatal: true
+  vars:
+    home: "{{ ansible_facts.env.HOME }}"
+    cfg: "{{ home }}/.config/podtest"
+    units: "{{ home }}/.config/systemd/user"
+  environment:
+    XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts.user_uid }}"
+    DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ ansible_facts.user_uid }}/bus"
+  tasks:
+    - ansible.builtin.assert:
+        that:
+          - maintenance_confirmed | default(false) | bool
+          - hostvars.localhost.release_manifest is defined
+          - hostvars.localhost.release_manifest.podtest_sha == podtest_revision
+          - hostvars.localhost.release_manifest.invoker_sha == invoker_revision
+          - invoker_formats | length > 0
+          - invoker_formats | difference(['standard', 'lua']) | length == 0
+          - (invoker_images | default([]) | reject('match', '^.+@sha256:[0-9a-f]{64}$') | list | length) == 0
+    - name: Prepare Invoker directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: '0700'
+      loop: "{{ [cfg, units, home + '/.local/bin'] + (invoker_formats | map('regex_replace', '^', cfg + '/') | list) }}"
+    - name: Create persistent state directories
+      ansible.builtin.file:
+        path: "{{ cfg }}/{{ item }}/state"
+        state: directory
+        mode: '0700'
+      loop: "{{ invoker_formats }}"
+    - name: Enable rootless Podman socket
+      ansible.builtin.systemd_service:
+        name: podman.socket
+        scope: user
+        enabled: true
+        state: started
+    - name: Fetch execution images by digest
+      ansible.builtin.command:
+        argv: [podman, pull, --policy=missing, '{{ item }}']
+      loop: "{{ invoker_images | default([]) }}"
+    - name: Install private Invoker configuration and trust material
+      ansible.builtin.copy:
+        src: "{{ site_dir }}/{{ inventory_hostname }}/{{ item.0 }}/{{ item.1 }}"
+        dest: "{{ cfg }}/{{ item.0 }}/{{ item.1 }}"
+        mode: '0600'
+      loop: "{{ invoker_formats | product(['invoker.env', 'invoker.json', 'client.crt', 'client.key', 'control-ca.crt', 's3-ca.crt']) | list }}"
+      no_log: true
+    - name: Install Invoker programs
+      ansible.builtin.copy:
+        src: "{{ release_dir }}/{{ item }}"
+        dest: "{{ home }}/.local/bin/{{ item }}"
+        mode: '0755'
+      loop: "{{ ['podtest-invoker', 'podtest-lua-runner'] if 'lua' in invoker_formats else ['podtest-invoker'] }}"
+    - name: Install Invoker service
+      ansible.builtin.copy:
+        src: "{{ release_dir }}/podtest-execution@.service"
+        dest: "{{ units }}/podtest-execution@.service"
+        mode: '0644'
+    - name: Start or restart Invokers
+      ansible.builtin.systemd_service:
+        name: "podtest-execution@{{ item }}.service"
+        scope: user
+        daemon_reload: true
+        enabled: true
+        state: restarted
+      loop: "{{ invoker_formats }}"

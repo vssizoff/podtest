@@ -1,0 +1,80 @@
+name: Release pair
+on:
+  workflow_dispatch:
+    inputs:
+      podtest_sha:
+        required: true
+        type: string
+      invoker_sha:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  release-pair:
+    # A dedicated ephemeral, rootless runner. Never schedule pull_request here.
+    environment: release-pair
+    runs-on: [self-hosted, linux, x64, podtest-release]
+    timeout-minutes: 45
+    env:
+      PODTEST_SHA: ${{ inputs.podtest_sha }}
+      INVOKER_SHA: ${{ inputs.invoker_sha }}
+      PODTEST_PODMAN_SOCKET: ${{ vars.RELEASE_PODMAN_SOCKET }}
+      PODTEST_LUA_LIBRARIES: ${{ vars.RELEASE_LUA_LIBRARIES }}
+      PODTEST_STANDARD_SH_IMAGE: ${{ vars.RELEASE_STANDARD_SH_IMAGE }}
+      PODTEST_STANDARD_JS_IMAGE: ${{ vars.RELEASE_STANDARD_JS_IMAGE }}
+    steps:
+      - name: Reject moving refs
+        shell: bash
+        run: '[[ $PODTEST_SHA =~ ^[0-9a-f]{40}$ && $INVOKER_SHA =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.podtest_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: backend
+      - uses: actions/checkout@v4
+        with:
+          repository: vssizoff/podtestInvoker
+          ref: ${{ inputs.invoker_sha }}
+          token: ${{ secrets.RELEASE_INVOKER_READ_TOKEN || github.token }}
+          persist-credentials: false
+          path: invoker
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - name: Verify exact checkouts and schema
+        working-directory: backend
+        run: |
+          test "$(git rev-parse HEAD)" = "$PODTEST_SHA"
+          test "$(git -C ../invoker rev-parse HEAD)" = "$INVOKER_SHA"
+          test -z "$(git status --porcelain)"
+          test -z "$(git -C ../invoker status --porcelain)"
+          bash proto/check-invoker.sh ../invoker
+          bash proto/generate-go.sh
+      - name: Build and test both checkouts
+        run: |
+          mkdir -p "$RUNNER_TEMP/podtest-release"
+          output="$RUNNER_TEMP/podtest-release"
+          (cd backend && go test ./... && go build -trimpath -o "$output/backend" ./cmd/backend)
+          cd invoker
+          args=(-Doptimize=ReleaseSafe -Dartifact-control=true -Dstandard-worker=true -Dlua-runner=true)
+          if [[ -n ${PODTEST_GRPC_PREFIX:-} ]]; then args+=("-Dgrpc-prefix=$PODTEST_GRPC_PREFIX"); fi
+          zig build test "${args[@]}"
+          zig build "${args[@]}" --prefix "$RUNNER_TEMP/podtest-invoker"
+          cp "$RUNNER_TEMP/podtest-invoker/bin/"{podtest-invoker,podtest-lua-runner} "$output/"
+      - name: Require protected Standard and Lua acceptance
+        working-directory: backend
+        run: bash deploy/release/acceptance.sh "$RUNNER_TEMP/podtest-release" "$RUNNER_TEMP/podtest-release/acceptance.jsonl"
+      - name: Build images and seal release bundle
+        working-directory: backend
+        run: bash deploy/release/package.sh ../invoker "$RUNNER_TEMP/podtest-release"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pair-${{ inputs.podtest_sha }}-${{ inputs.invoker_sha }}
+          path: ${{ runner.temp }}/podtest-release/
+          if-no-files-found: error
+          compression-level: 0

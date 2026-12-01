@@ -1,0 +1,7 @@
+services:
+  backend-api: {image: '${PODTEST_BACKEND_IMAGE:?verified release image required}'}
+  backend-worker: {image: '${PODTEST_BACKEND_IMAGE:?verified release image required}'}
+  db-migrate: {image: '${PODTEST_BACKEND_IMAGE:?verified release image required}'}
+  storage-init: {image: '${PODTEST_BACKEND_IMAGE:?verified release image required}'}
+  openfga-model: {image: '${PODTEST_BACKEND_IMAGE:?verified release image required}'}
+  nginx: {image: '${PODTEST_NGINX_IMAGE:?verified release image required}'}

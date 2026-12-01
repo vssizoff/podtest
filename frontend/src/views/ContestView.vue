@@ -133,7 +133,10 @@ const join = () => run(async () => {
 const selectTab = (name: string) => run(async () => {
   tab.value = name
   if (name === 'materials') materials.value = (await api<Page<Material>>(`${path}/materials`)).items
-  if (name === 'scoreboard') board.value = await api<Scoreboard>(`${path}/scoreboard`)
+  if (name === 'scoreboard') {
+    board.value = undefined
+    board.value = await api<Scoreboard>(`${path}/scoreboard`)
+  }
 })
 </script>
 
@@ -192,7 +195,7 @@ const selectTab = (name: string) => run(async () => {
         <a v-if="m.attachment_name" :href="`/api/v1${path}/materials/${m.material_id}/attachment`">Download {{ m.attachment_name }}</a>
       </article>
       <p v-if="!materials.length" class="muted">No materials attached.</p>
-      <MaterialEditor v-if="contest.can_manage" :contest="id" :position="materials.length" @saved="selectTab('materials')" />
+      <MaterialEditor v-if="contest.can_manage" :key="id" :contest="id" :attachments="materials" @saved="selectTab('materials')" />
     </div>
     <div v-else-if="tab === 'scoreboard' && board" class="table-scroll">
       <table><thead><tr><th>Participant</th><th v-for="p in board.problems" :key="p.id">{{ p.title }}</th><th>Total</th></tr></thead>

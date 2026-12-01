@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"podtest/internal/artifact"
 	"podtest/internal/authorization"
+	"podtest/internal/contestlimit"
 	"podtest/internal/db"
 	"podtest/internal/statement"
 )
@@ -437,6 +438,9 @@ func (m Manager) Attach(ctx context.Context, user, contest string, in AttachInpu
 	err = db.Tx(ctx, m.Pool, func(tx pgx.Tx) error {
 		var lock string
 		if err := tx.QueryRow(ctx, `SELECT id FROM contests WHERE id=$1 AND archived_at IS NULL FOR UPDATE`, contest).Scan(&lock); err != nil {
+			return err
+		}
+		if err := contestlimit.CheckAttachment(ctx, tx, contest); err != nil {
 			return err
 		}
 		if err := tx.QueryRow(ctx, `INSERT INTO contest_problems(contest_id,problem_id,problem_revision_id,position,max_score,submission_limit,verdict_visibility) SELECT $1,problem_id,id,$4,$5::numeric,$6,$7 FROM problem_revisions WHERE id=$3 AND problem_id=$2 AND status='published' RETURNING id`, contest, in.ProblemID, in.RevisionID, in.Position, in.MaxScore, in.SubmissionLimit, in.VerdictVisibility).Scan(&id); err != nil {

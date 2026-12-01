@@ -1,0 +1,21 @@
+[Unit]
+Description=Podtest Compose stack
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=%h/podtest
+Environment=PODTEST_DEV_DIR=%h/.config/podtest
+Environment=PODTEST_SKIP_BUILD=1
+EnvironmentFile=-%h/.config/podtest/release.env
+ExecStart=/bin/sh deploy/up.sh --env-file %h/.config/podtest/stack.env -p podtest -f compose.yaml -f compose.dev-invoker.yaml $PODTEST_COMPOSE_EXTRA_ARGS
+ExecStop=podman-compose --env-file %h/.config/podtest/stack.env -p podtest -f compose.yaml -f compose.dev-invoker.yaml stop nginx backend-api backend-worker
+ExecStop=podman-compose --env-file %h/.config/podtest/stack.env -p podtest -f compose.yaml -f compose.dev-invoker.yaml stop openfga postgres nats minio
+TimeoutStartSec=300
+TimeoutStopSec=120
+UMask=0077
+
+[Install]
+WantedBy=default.target

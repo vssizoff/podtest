@@ -52,6 +52,36 @@ paths:
           content:
             application/octet-stream:
               schema: { type: string, format: binary }
+    patch:
+      operationId: changeMaterialAttachmentSettings
+      security: [{ SessionCookie: [], CSRF: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [position, visibility], properties: { position: { type: integer, minimum: 0 }, visibility: { enum: [contest, managers] } } }
+      responses:
+        '204': { description: Changed position and visibility without changing the pinned revision }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /contests/{id}/materials/{materialId}/attachment/revision:
+    parameters: [{ $ref: '#/components/parameters/ID' }, { name: materialId, in: path, required: true, schema: { type: string, format: uuid } }]
+    put:
+      operationId: changePinnedMaterialRevision
+      security: [{ SessionCookie: [], CSRF: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [material_revision_id], properties: { material_revision_id: { type: string, format: uuid } } }
+      responses:
+        '204': { description: Changed the pinned revision without changing position or visibility }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
   /health/live:
     get:
       security: []
@@ -256,7 +286,9 @@ paths:
         content:
           application/json:
             schema: { type: object, properties: { user_id: { type: string, format: uuid }, self: { type: boolean, default: false } } }
-      responses: { '204': { description: Registered; unique per contest and user } }
+      responses:
+        '204': { description: Registered; unique per contest and user }
+        '409': { description: 'contest_participant_limit: at most 5000 active participants' }
   /contests/{id}/participants/{userId}:
     parameters: [{ $ref: '#/components/parameters/ID' }, { name: userId, in: path, required: true, schema: { type: string, format: uuid } }]
     delete:
@@ -276,7 +308,9 @@ paths:
         content:
           application/json:
             schema: { type: object, required: [problem_id, problem_revision_id, position, max_score, verdict_visibility], properties: { problem_id: { type: string, format: uuid }, problem_revision_id: { type: string, format: uuid }, position: { type: integer, minimum: 0 }, max_score: { type: string, pattern: '^[0-9]{1,12}(\.[0-9]{1,6})?$' }, submission_limit: { type: [integer, 'null'], minimum: 1 }, verdict_visibility: { enum: [hidden, summary, tests] } } }
-      responses: { '201': { description: Pinned problem } }
+      responses:
+        '201': { description: Pinned problem }
+        '409': { description: 'contest_task_limit: at most 250 attached tasks' }
   /contests/{id}/problems/import/polygon:
     parameters: [{ $ref: '#/components/parameters/ID' }]
     post:
@@ -294,6 +328,7 @@ paths:
                 file: { type: string, format: binary, description: ZIP with root problem.xml; up to 64 MiB }
       responses:
         '201': { description: Imported problem_id, revision_id, contest_problem_id and package report }
+        '409': { description: 'contest_task_limit: at most 250 attached tasks' }
         '403': { description: Contest management permission required }
         '413': { description: Archive too large }
         '422': { description: Invalid Polygon archive }
@@ -424,8 +459,10 @@ paths:
       requestBody:
         content:
           application/json:
-            schema: { type: object, required: [material_id, material_revision_id, position, visibility], properties: { material_id: { type: string, format: uuid }, material_revision_id: { type: string, format: uuid }, position: { type: integer, minimum: 0 }, visibility: { enum: [contest, managers] } } }
-      responses: { '204': { description: Attached } }
+            schema: { type: object, required: [material_id, material_revision_id, position, visibility], properties: { material_id: { type: string, format: uuid }, material_revision_id: { type: string, format: uuid }, position: { type: integer, minimum: 0 }, visibility: { enum: [contest, managers] }, create_only: { type: boolean, default: false } } }
+      responses:
+        '204': { description: Attached }
+        '409': { $ref: '#/components/responses/Error' }
   /materials:
     post:
       operationId: createMaterial
@@ -582,12 +619,16 @@ paths:
     parameters: [{ $ref: '#/components/parameters/ID' }]
     get:
       operationId: getScoreboard
-      responses: { '200': { description: Current published score snapshot or default base scores } }
+      responses:
+        '200': { description: Current published score snapshot or default base scores }
+        '409': { description: 'scoreboard_contest_limit: contest exceeds a supported limit' }
   /contests/{id}/scoreboard/me:
     parameters: [{ $ref: '#/components/parameters/ID' }]
     get:
       operationId: getMyScoreboardRow
-      responses: { '200': { description: Current user's own row } }
+      responses:
+        '200': { description: Current user's own row }
+        '409': { description: 'scoreboard_contest_limit: contest exceeds a supported limit' }
   /contests/{id}/problems/{problemId}/grader-runs:
     parameters: [{ $ref: '#/components/parameters/ID' }, { name: problemId, in: path, required: true, schema: { type: string, format: uuid } }]
     post:

@@ -1,0 +1,14 @@
+[Unit]
+Description=Podtest Invoker artifact control (mTLS)
+Requires=podtest-stack.service
+After=podtest-stack.service
+
+[Service]
+EnvironmentFile=%h/.config/podtest/artifacts.env
+ExecStart=%h/.local/bin/backend invoker-artifacts
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+
+[Install]
+WantedBy=default.target

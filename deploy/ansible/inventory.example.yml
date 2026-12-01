@@ -1,0 +1,21 @@
+all:
+  vars:
+    ansible_user: podtest
+    site_dir: "{{ playbook_dir }}/site"
+    release_dir: /absolute/path/to/release-bundle
+    podtest_revision: REPLACE_WITH_FULL_PODTEST_GIT_SHA
+    invoker_revision: REPLACE_WITH_FULL_INVOKER_GIT_SHA
+  children:
+    podtest_stack:
+      hosts:
+        app:
+          ansible_host: app.example.org
+          podtest_repo: https://git.example.org/podtest.git
+          podtest_ready_url: http://127.0.0.1:8088/api/v1/health/ready
+          podtest_grader: false
+    podtest_invokers:
+      hosts:
+        app:
+          invoker_formats: [standard, lua]
+          # Keys must be complete registry references pinned by digest.
+          invoker_images: []

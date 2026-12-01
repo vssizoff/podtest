@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"podtest/internal/authorization"
+	"podtest/internal/contestlimit"
 	"podtest/internal/db"
 )
 
@@ -60,6 +61,9 @@ func (m Manager) ImportPolygon(ctx context.Context, auth *authorization.Manager,
 	err = db.Tx(ctx, m.Pool, func(tx pgx.Tx) error {
 		var locked string
 		if err := tx.QueryRow(ctx, `SELECT id FROM contests WHERE id=$1 AND archived_at IS NULL FOR UPDATE`, contest).Scan(&locked); err != nil {
+			return err
+		}
+		if err := contestlimit.CheckAttachment(ctx, tx, contest); err != nil {
 			return err
 		}
 		if err := tx.QueryRow(ctx, `INSERT INTO problems(created_by,title) VALUES($1,$2) RETURNING id`, user, title).Scan(&out.ProblemID); err != nil {

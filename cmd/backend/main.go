@@ -37,6 +37,9 @@ func run() error {
 	if mode == "fga-load" {
 		return authorization.Load(ctx, os.Getenv("FGA_URL"), os.Getenv("FGA_TOKEN"), os.Getenv("FGA_STORE_ID"))
 	}
+	if mode == "queue-bootstrap" {
+		return judging.BootstrapQueue(ctx, os.Getenv("NATS_URL"))
+	}
 	pool, err := pgxpool.New(ctx, os.Getenv("DATABASE_URL"))
 	if err != nil {
 		return err

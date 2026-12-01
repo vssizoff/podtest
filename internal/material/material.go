@@ -53,7 +53,10 @@ type Attachment struct {
 	RevisionID string `json:"material_revision_id"`
 	Position   int    `json:"position"`
 	Visibility string `json:"visibility"`
+	CreateOnly bool   `json:"create_only,omitempty"`
 }
+
+var ErrAlreadyAttached = errors.New("material is already attached")
 
 func (m Manager) Create(ctx context.Context, user string, in Input) (Material, error) {
 	in.Title = strings.TrimSpace(in.Title)
@@ -126,7 +129,41 @@ func (m Manager) Attach(ctx context.Context, contest string, in Attachment) erro
 	if in.Position < 0 || (in.Visibility != "contest" && in.Visibility != "managers") {
 		return ErrInvalid
 	}
-	result, err := m.Pool.Exec(ctx, `INSERT INTO contest_materials(contest_id,material_id,material_revision_id,position,visibility) SELECT $1,r.material_id,r.id,$4,$5 FROM material_revisions r WHERE r.id=$3 AND r.material_id=$2 ON CONFLICT(contest_id,material_id) DO UPDATE SET material_revision_id=excluded.material_revision_id,position=excluded.position,visibility=excluded.visibility`, contest, in.MaterialID, in.RevisionID, in.Position, in.Visibility)
+	result, err := m.Pool.Exec(ctx, `INSERT INTO contest_materials(contest_id,material_id,material_revision_id,position,visibility) SELECT $1,r.material_id,r.id,$4,$5 FROM material_revisions r WHERE r.id=$3 AND r.material_id=$2 ON CONFLICT(contest_id,material_id) DO UPDATE SET material_revision_id=excluded.material_revision_id,position=excluded.position,visibility=excluded.visibility WHERE NOT $6::boolean`, contest, in.MaterialID, in.RevisionID, in.Position, in.Visibility, in.CreateOnly)
+	if err == nil && result.RowsAffected() != 1 {
+		if in.CreateOnly {
+			var exists bool
+			if err := m.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM contest_materials WHERE contest_id=$1 AND material_id=$2)`, contest, in.MaterialID).Scan(&exists); err != nil {
+				return err
+			}
+			if exists {
+				return ErrAlreadyAttached
+			}
+		}
+		return pgx.ErrNoRows
+	}
+	return err
+}
+
+type AttachmentSettings struct {
+	Position   *int   `json:"position"`
+	Visibility string `json:"visibility"`
+}
+
+func (m Manager) ChangeAttachmentSettings(ctx context.Context, contest, material string, in AttachmentSettings) error {
+	if in.Position == nil || *in.Position < 0 || (in.Visibility != "contest" && in.Visibility != "managers") {
+		return ErrInvalid
+	}
+	result, err := m.Pool.Exec(ctx, `UPDATE contest_materials SET position=$3,visibility=$4 WHERE contest_id=$1 AND material_id=$2`, contest, material, *in.Position, in.Visibility)
+	if err == nil && result.RowsAffected() != 1 {
+		return pgx.ErrNoRows
+	}
+	return err
+}
+
+func (m Manager) ChangeRevision(ctx context.Context, contest, material, revision string) error {
+	result, err := m.Pool.Exec(ctx, `UPDATE contest_materials cm SET material_revision_id=r.id
+		FROM material_revisions r WHERE cm.contest_id=$1 AND cm.material_id=$2 AND r.id=$3 AND r.material_id=cm.material_id`, contest, material, revision)
 	if err == nil && result.RowsAffected() != 1 {
 		return pgx.ErrNoRows
 	}

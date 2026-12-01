@@ -670,9 +670,10 @@ func (x *RunLease) GetFencingToken() []byte {
 type RenewLeaseResponse struct {
 	state            protoimpl.MessageState `protogen:"open.v1"`
 	LeaseExpiresUnix int64                  `protobuf:"varint,1,opt,name=lease_expires_unix,json=leaseExpiresUnix,proto3" json:"lease_expires_unix,omitempty"`
-	CancelRequested  bool                   `protobuf:"varint,2,opt,name=cancel_requested,json=cancelRequested,proto3" json:"cancel_requested,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// Stop execution and report RUN_CANCELLED after cleanup. Expiry is unchanged.
+	CancelRequested bool `protobuf:"varint,2,opt,name=cancel_requested,json=cancelRequested,proto3" json:"cancel_requested,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *RenewLeaseResponse) Reset() {

@@ -15,7 +15,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/nats-io/nats.go"
 	"podtest/internal/artifact"
 	"podtest/internal/db"
 	"podtest/internal/problem"
@@ -85,12 +84,7 @@ print('lua fixture completed')
 	subs := Submissions{Pool: pool, Artifacts: store}
 	sub, err := subs.Submit(ctx, user, contest, cp, "posix_sh", []byte("printf hello\n"))
 	must(err)
-	nc, err := nats.Connect(os.Getenv("PODTEST_NATS_URL"))
-	must(err)
-	defer nc.Close()
-	js, err := nc.JetStream()
-	must(err)
-	must(provisionStandardQueue(ctx, js))
+	_, js, _, queueEnv := executionQueue(t, ctx, os.Getenv("PODTEST_NATS_URL"), "lua")
 	must(dispatch(ctx, pool, js))
 	invoker := uuid.NewString()
 	_, _, tlsEnv := artifactClients(t, invoker, &ArtifactControl{Pool: pool, Store: store})
@@ -103,6 +97,7 @@ print('lua fixture completed')
 	command := func() *exec.Cmd {
 		cmd := exec.CommandContext(ctx, binary, "work-lua-once", config)
 		cmd.Env = append(os.Environ(), tlsEnv...)
+		cmd.Env = append(cmd.Env, queueEnv...)
 		return cmd
 	}
 	cmd := command()
@@ -172,5 +167,43 @@ print('lua fixture completed')
 	must(err)
 	if len(items) != 1 || items[0].Status != "cancelled" || items[0].CancelPending || containers() != "" {
 		t.Fatalf("unexpected Lua cancellation: %+v", items)
+	}
+
+	// Crash with an active container, expire the saved execution deadline and
+	// verify that recovery reports timeout instead of starting Lua again.
+	timed, err := subs.Submit(ctx, user, contest, cp, "posix_sh", []byte("exec sleep 30\n"))
+	must(err)
+	must(pool.QueryRow(ctx, `SELECT id,run_id FROM judging_attempts WHERE submission_id=$1`, timed.ID).Scan(&attempt, &run))
+	must(dispatch(ctx, pool, js))
+	worker = command()
+	must(worker.Start())
+	defer worker.Process.Kill()
+	go func(cmd *exec.Cmd) { done <- cmd.Wait() }(worker)
+	for !strings.Contains(containers(), "running") {
+		select {
+		case err := <-done:
+			t.Fatalf("Lua worker exited before deadline fault: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-ticker.C:
+		}
+	}
+	must(worker.Process.Kill())
+	<-done
+	deadline := filepath.Join(state, "standard-runs", run, "deadline")
+	saved, err := os.ReadFile(deadline)
+	must(err)
+	boot, _, ok := bytes.Cut(saved, []byte("\n"))
+	if !ok || len(boot) != 36 {
+		t.Fatalf("invalid persisted deadline: %q", saved)
+	}
+	must(os.WriteFile(deadline, append(boot, '\n', '1'), 0600))
+	if out, err := command().CombinedOutput(); err != nil {
+		t.Fatalf("Lua timeout recovery: %v\n%s", err, out)
+	}
+	items, err = subs.Attempts(ctx, timed.ID, "manager")
+	must(err)
+	if len(items) != 1 || items[0].Status != "timeout" || containers() != "" {
+		t.Fatalf("unexpected Lua timeout recovery: %+v", items)
 	}
 }

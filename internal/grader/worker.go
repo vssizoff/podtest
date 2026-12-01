@@ -170,13 +170,7 @@ func (m Manager) execute(ctx context.Context, image string, run Run) error {
 	if err := json.Unmarshal(output.Bytes(), &result); err != nil {
 		return err
 	}
-	if err := m.Submit(ctx, run.ID, run.Capability, result); err != nil {
-		return err
-	}
-	if run.Mode == "publish" {
-		_, err = m.Publish(ctx, "", run.ID)
-	}
-	return err
+	return m.Submit(ctx, run.ID, run.Capability, result)
 }
 
 const builtinGrader = `

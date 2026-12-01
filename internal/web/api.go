@@ -18,6 +18,7 @@ import (
 	"podtest/internal/auth"
 	"podtest/internal/authorization"
 	"podtest/internal/catalog"
+	"podtest/internal/contestlimit"
 	"podtest/internal/grader"
 	"podtest/internal/judging"
 	"podtest/internal/material"
@@ -101,6 +102,8 @@ func Router(pool *pgxpool.Pool, sessions *auth.Sessions, authz *authorization.Ma
 			p.Get("/contests/{id}/problems/{problemId}/revisions", a.pinnedProblemRevisions)
 			p.Get("/contests/{id}/materials", a.contestMaterials)
 			p.Get("/contests/{id}/materials/{materialId}/attachment", a.materialAttachment)
+			p.Patch("/contests/{id}/materials/{materialId}/attachment", a.changeMaterialSettings)
+			p.Put("/contests/{id}/materials/{materialId}/attachment/revision", a.changeMaterialRevision)
 			p.Post("/materials", a.createMaterial)
 			p.With(a.resource("material", "can_view")).Get("/materials/{id}", a.getMaterial)
 			p.With(a.resource("material", "can_view")).Get("/materials/{id}/revisions", a.materialHistory)
@@ -433,6 +436,14 @@ func (a *api) failure(w http.ResponseWriter, r *http.Request, err error) {
 		problem(w, r, 409, "execution_unavailable", err.Error())
 	case errors.Is(err, judging.ErrCancelUnavailable):
 		problem(w, r, 409, "cancel_unavailable", err.Error())
+	case errors.Is(err, material.ErrAlreadyAttached):
+		problem(w, r, 409, "material_already_attached", err.Error())
+	case errors.Is(err, contestlimit.ErrProblems):
+		problem(w, r, 409, "contest_task_limit", err.Error())
+	case errors.Is(err, contestlimit.ErrParticipants):
+		problem(w, r, 409, "contest_participant_limit", err.Error())
+	case errors.Is(err, contestlimit.ErrScoreboard):
+		problem(w, r, 409, "scoreboard_contest_limit", err.Error())
 	case errors.Is(err, judging.ErrInvalid):
 		problem(w, r, 422, "submission_invalid", err.Error())
 	case errors.Is(err, grader.ErrInvalid), errors.Is(err, material.ErrInvalid), errors.Is(err, catalog.ErrInvalid), errors.Is(err, catalog.ErrSettings), errors.Is(err, problems.ErrInvalid), errors.Is(err, problems.ErrArchive), errors.Is(err, problems.ErrMissingRunner), errors.Is(err, problems.ErrMissingPackage), errors.Is(err, problems.ErrIncomplete), errors.Is(err, problems.ErrReservedFile), errors.Is(err, problems.ErrUnsupported), errors.Is(err, statement.ErrInvalid):

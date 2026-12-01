@@ -22,6 +22,9 @@ const (
 )
 
 func RunWorker(ctx context.Context, pool *pgxpool.Pool, url string) error {
+	if profile := os.Getenv("PODTEST_NATS_PROFILE"); profile != "" && profile != "protected" {
+		return errors.New("unknown PODTEST_NATS_PROFILE")
+	}
 	if os.Getenv("JUDGING_NO_INVOKER") == "true" {
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
@@ -39,18 +42,13 @@ func RunWorker(ctx context.Context, pool *pgxpool.Pool, url string) error {
 	if url == "" {
 		return errors.New("NATS_URL is required")
 	}
-	nc, err := nats.Connect(url, nats.Timeout(5*time.Second), nats.MaxReconnects(-1))
-	if err != nil {
-		return err
-	}
-	defer nc.Close()
-	js, err := nc.JetStream()
-	if err != nil {
-		return err
-	}
-	if err = provisionStandardQueue(ctx, js); err != nil {
-		return err
-	}
+	publisherCtx, stopPublisher := context.WithCancel(ctx)
+	publisherDone := make(chan struct{})
+	go func() {
+		defer close(publisherDone)
+		runQueuePublisher(publisherCtx, pool, url)
+	}()
+	defer func() { stopPublisher(); <-publisherDone }()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
@@ -63,8 +61,8 @@ func RunWorker(ctx context.Context, pool *pgxpool.Pool, url string) error {
 		if err := failUnassigned(ctx, pool, true, "Task revision is not available for execution"); err != nil && ctx.Err() == nil {
 			slog.Error("unavailable judging revision", "error", err)
 		}
-		if err := dispatch(ctx, pool, js); err != nil && ctx.Err() == nil {
-			slog.Error("judging outbox", "error", err)
+		if err := admitQueued(ctx, pool); err != nil && ctx.Err() == nil {
+			slog.Error("judging admission", "error", err)
 		}
 		select {
 		case <-ctx.Done():
@@ -207,7 +205,7 @@ func failUnassigned(ctx context.Context, pool *pgxpool.Pool, onlyUnavailable boo
 		return err
 	})
 }
-func dispatch(ctx context.Context, pool *pgxpool.Pool, js nats.JetStreamContext) error {
+func admitQueued(ctx context.Context, pool *pgxpool.Pool) error {
 	return db.Tx(ctx, pool, func(tx pgx.Tx) error {
 		var contest, attempt string
 		err := tx.QueryRow(ctx, `SELECT id FROM contests c WHERE EXISTS(SELECT FROM queue_entries q JOIN contest_settings s ON s.contest_id=q.contest_id WHERE q.contest_id=c.id AND q.status='waiting' AND (s.max_queued_submissions IS NULL OR (SELECT count(*) FROM queue_entries a WHERE a.contest_id=q.contest_id AND a.participant_id=q.participant_id AND a.status IN ('queued','assigned'))<s.max_queued_submissions)) ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED`).Scan(&contest)
@@ -222,26 +220,9 @@ func dispatch(ctx context.Context, pool *pgxpool.Pool, js nats.JetStreamContext)
 				}
 			}
 		}
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return err
-		}
-		var id, topic, dedup string
-		var data []byte
-		err = tx.QueryRow(ctx, `SELECT e.id,e.topic,e.dedup_key,e.payload FROM outbox_events e JOIN queue_entries q ON q.attempt_id::text=e.dedup_key JOIN judging_attempts j ON j.id=q.attempt_id JOIN problem_revisions r ON r.id=j.target_problem_revision_id
-			WHERE e.published_at IS NULL AND e.topic IN ($1,$2) AND q.status='queued' AND j.status='queued' AND `+problem.RunnableRevisionSQL+`
-			ORDER BY e.created_at,e.id LIMIT 1 FOR UPDATE OF e SKIP LOCKED`, Subject, luaSubject).Scan(&id, &topic, &dedup, &data)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
-		if err != nil {
-			return err
-		}
-		publish, cancel := context.WithTimeout(ctx, 4*time.Second)
-		defer cancel()
-		if _, err = js.Publish(topic, data, nats.MsgId(dedup), nats.Context(publish)); err != nil {
-			return err
-		}
-		_, err = tx.Exec(ctx, `UPDATE outbox_events SET published_at=now() WHERE id=$1`, id)
 		return err
 	})
 }

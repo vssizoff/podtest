@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"podtest/internal/db"
 )
@@ -94,6 +95,97 @@ func TestWorkerPublication(t *testing.T) {
 	must(pool.QueryRow(ctx, `SELECT current_score_publication_id FROM contests WHERE id=$1`, contest).Scan(&published))
 	if newID == id || *published != newID {
 		t.Fatal("publication was not switched")
+	}
+	retriedID, err := m.Publish(ctx, actor, manual.ID)
+	must(err)
+	if retriedID != newID {
+		t.Fatal("repeated publish returned a different publication")
+	}
+	// Force a publication failure with a test-only CHECK, without changing
+	// how Submit executes the calculation or commits its transaction.
+	auto, _, err := m.Create(ctx, actor, contest, cp, "manual", "publish")
+	must(err)
+	_, err = pool.Exec(ctx, `ALTER TABLE score_publications ADD CONSTRAINT test_reject_publish CHECK (false) NOT VALID`)
+	must(err)
+	_, scope, err := m.Snapshot(ctx, auto.ID, auto.Capability)
+	must(err)
+	payload := ScorePayload{Log: "test"}
+	for _, id := range scope.Participants {
+		payload.Scores = append(payload.Scores, Score{ParticipantID: id, ContestProblemID: cp, Value: "8"})
+	}
+	var constraintErr *pgconn.PgError
+	if err := m.Submit(ctx, auto.ID, auto.Capability, payload); !errors.As(err, &constraintErr) || constraintErr.ConstraintName != "test_reject_publish" {
+		t.Fatalf("expected publication constraint failure, got %v", err)
+	}
+	var written int
+	must(pool.QueryRow(ctx, `SELECT g.status,c.current_score_publication_id,(SELECT count(*) FROM grader_scores WHERE grader_run_id=g.id)
+		FROM grader_runs g JOIN contests c ON c.id=g.contest_id WHERE g.id=$1`, auto.ID).Scan(&status, &published, &written))
+	if status != "pending" || written != 0 || published == nil || *published != newID {
+		t.Fatalf("failed transaction persisted state: status=%s publication=%v scores=%d", status, published, written)
+	}
+	_, err = pool.Exec(ctx, `ALTER TABLE score_publications DROP CONSTRAINT test_reject_publish`)
+	must(err)
+	_, err = pool.Exec(ctx, `CREATE FUNCTION test_reject_publish_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RAISE EXCEPTION 'simulated publication commit failure'; END $$;
+		CREATE CONSTRAINT TRIGGER test_reject_publish_commit AFTER INSERT ON score_publications
+		DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_reject_publish_commit()`)
+	must(err)
+	var commitErr *pgconn.PgError
+	if err := m.Submit(ctx, auto.ID, auto.Capability, payload); !errors.As(err, &commitErr) || commitErr.Message != "simulated publication commit failure" {
+		t.Fatalf("expected deferred publication failure, got %v", err)
+	}
+	must(pool.QueryRow(ctx, `SELECT g.status,c.current_score_publication_id,
+		(SELECT count(*) FROM grader_scores WHERE grader_run_id=g.id)+(SELECT count(*) FROM score_publications WHERE grader_run_id=g.id)
+		FROM grader_runs g JOIN contests c ON c.id=g.contest_id WHERE g.id=$1`, auto.ID).Scan(&status, &published, &written))
+	if status != "pending" || written != 0 || published == nil || *published != newID {
+		t.Fatalf("commit failure persisted state: status=%s publication=%v rows=%d", status, published, written)
+	}
+	_, err = pool.Exec(ctx, `DROP TRIGGER test_reject_publish_commit ON score_publications; DROP FUNCTION test_reject_publish_commit()`)
+	must(err)
+	must(m.Submit(ctx, auto.ID, auto.Capability, payload))
+	var currentMatches bool
+	must(pool.QueryRow(ctx, `SELECT g.status, EXISTS(SELECT 1 FROM score_publications p WHERE p.id=c.current_score_publication_id AND p.grader_run_id=g.id)
+		FROM grader_runs g JOIN contests c ON c.id=g.contest_id WHERE g.id=$1`, auto.ID).Scan(&status, &currentMatches))
+	if status != "completed" || !currentMatches {
+		t.Fatal("publish submission did not commit both calculation and publication")
+	}
+	retriedID, err = m.Publish(ctx, actor, manual.ID)
+	must(err)
+	must(pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM score_publications p JOIN contests c ON c.current_score_publication_id=p.id WHERE p.grader_run_id=$1)`, auto.ID).Scan(&currentMatches))
+	if retriedID != newID || !currentMatches {
+		t.Fatal("retry of older publication displaced the newer snapshot")
+	}
+	var otherCP string
+	must(pool.QueryRow(ctx, `SELECT id FROM contest_problems WHERE contest_id=$1 AND position=1`, contest).Scan(&otherCP))
+	other, _, err := m.Create(ctx, actor, contest, otherCP, "manual", "publish")
+	must(err)
+	latest, _, err := m.Create(ctx, actor, contest, cp, "manual", "publish")
+	must(err)
+	otherPayload := ScorePayload{}
+	for _, id := range scope.Participants {
+		otherPayload.Scores = append(otherPayload.Scores, Score{ParticipantID: id, ContestProblemID: otherCP, Value: "9"})
+	}
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	go func() {
+		<-start
+		results <- m.Submit(ctx, latest.ID, latest.Capability, payload)
+	}()
+	go func() {
+		<-start
+		results <- m.Submit(ctx, other.ID, other.Capability, otherPayload)
+	}()
+	close(start)
+	firstErr, secondErr := <-results, <-results
+	must(firstErr)
+	must(secondErr)
+	var both bool
+	must(pool.QueryRow(ctx, `SELECT count(*) FILTER(WHERE v.contest_problem_id=$2 AND v.score=8)=$4
+		AND count(*) FILTER(WHERE v.contest_problem_id=$3 AND v.score=9)=$4
+		FROM contests c JOIN score_publication_values v ON v.publication_id=c.current_score_publication_id WHERE c.id=$1`,
+		contest, cp, otherCP, len(scope.Participants)).Scan(&both))
+	if !both {
+		t.Fatal("concurrent publications lost scores for one task")
 	}
 	stale, _, err := m.Create(ctx, actor, contest, cp, "manual", "preview")
 	must(err)
