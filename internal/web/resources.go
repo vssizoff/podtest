@@ -139,6 +139,7 @@ func (a *api) statements(w http.ResponseWriter, r *http.Request) {
 func (a *api) setStatement(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Source string `json:"source"`
+		Format string `json:"format"`
 	}
 	if !decode(w, r, &in) {
 		return
@@ -147,7 +148,7 @@ func (a *api) setStatement(w http.ResponseWriter, r *http.Request) {
 		a.failure(w, r, err)
 		return
 	}
-	item, err := a.revisionManager().SetStatement(r.Context(), chi.URLParam(r, "id"), chi.URLParam(r, "revisionId"), chi.URLParam(r, "locale"), in.Source)
+	item, err := a.revisionManager().SetStatement(r.Context(), chi.URLParam(r, "id"), chi.URLParam(r, "revisionId"), chi.URLParam(r, "locale"), in.Source, in.Format)
 	if err != nil {
 		a.failure(w, r, err)
 		return
@@ -355,10 +356,132 @@ func (a *api) task(w http.ResponseWriter, r *http.Request) {
 		a.failure(w, r, err)
 		return
 	}
+	canSubmit, err := a.catalog.Allowed(r.Context(), a.principalID(r), "can_submit", "contest", contest)
+	if err != nil {
+		a.failure(w, r, err)
+		return
+	}
+	canSubmit = canSubmit && item.ExecutionAvailable
+	if canSubmit {
+		err = a.pool.QueryRow(r.Context(), `SELECT c.status='open' AND (c.starts_at IS NULL OR c.starts_at<=now()) AND (c.ends_at IS NULL OR c.ends_at>now()) AND EXISTS (SELECT FROM contest_participants p WHERE p.contest_id=c.id AND p.user_id=$2 AND p.status='active') FROM contests c WHERE c.id=$1`, contest, a.principalID(r)).Scan(&canSubmit)
+		if err != nil {
+			a.failure(w, r, err)
+			return
+		}
+	}
 	json(w, 200, struct {
 		problems.Task
 		CanManageSubmissions bool `json:"can_manage_submissions"`
-	}{item, manager})
+		CanSubmit            bool `json:"can_submit"`
+	}{item, manager, canSubmit})
+}
+
+func (a *api) registerCourse(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if !uuidRE.MatchString(id) {
+		problemErr(w, r, 422, "invalid_id", "expected a UUID")
+		return
+	}
+	if err := a.catalog.RegisterCourse(r.Context(), a.principalID(r), id); err != nil {
+		a.failure(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *api) contestCourse(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if !a.requireObject(w, r, "can_view", "contest", id) {
+		return
+	}
+	ctx, user := r.Context(), a.principalID(r)
+	rows, err := a.pool.Query(ctx, `SELECT l.course_id FROM course_contests l JOIN courses c ON c.id=l.course_id WHERE l.contest_id=$1 AND c.archived_at IS NULL ORDER BY (l.course_id::text=$2) DESC,l.course_id`, id, r.URL.Query().Get("course"))
+	if err != nil {
+		a.failure(w, r, err)
+		return
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		a.failure(w, r, err)
+		return
+	}
+	for _, course := range ids {
+		ok, err := a.catalog.Allowed(ctx, user, "can_view", "course", course)
+		if err != nil {
+			a.failure(w, r, err)
+			return
+		}
+		if !ok {
+			continue
+		}
+		items, err := a.catalog.CourseContests(ctx, user, course)
+		if err != nil {
+			a.failure(w, r, err)
+			return
+		}
+		json(w, 200, map[string]any{"course_id": course, "items": items})
+		return
+	}
+	json(w, 200, map[string]any{"items": []catalog.Item{}})
+}
+
+func (a *api) contestProgress(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if !a.requireObject(w, r, "can_view", "contest", id) {
+		return
+	}
+	rows, err := a.pool.Query(r.Context(), `SELECT s.contest_problem_id,CASE
+	 WHEN bool_or(j.status IN ('waiting','queued','assigned','running','recovery') AND j.base_score IS NULL) THEN 'pending'
+	 WHEN cp.verdict_visibility='hidden' THEN ''
+	 WHEN max(j.base_score) FILTER (WHERE j.status='finished')>=cp.max_score THEN 'full'
+	 WHEN max(j.base_score) FILTER (WHERE j.status='finished')=0 THEN 'zero' ELSE '' END
+	 FROM submissions s JOIN contest_problems cp ON cp.id=s.contest_problem_id
+	 JOIN LATERAL (SELECT status,base_score FROM judging_attempts WHERE submission_id=s.id ORDER BY attempt_number DESC LIMIT 1) j ON true
+	 WHERE s.contest_id=$1 AND s.submitted_by=$2 AND cp.detached_at IS NULL
+	 GROUP BY s.contest_problem_id,cp.max_score,cp.verdict_visibility`, id, a.principalID(r))
+	if err != nil {
+		a.failure(w, r, err)
+		return
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var task, state string
+		if err := rows.Scan(&task, &state); err != nil {
+			a.failure(w, r, err)
+			return
+		}
+		out[task] = state
+	}
+	if err := rows.Err(); err != nil {
+		a.failure(w, r, err)
+		return
+	}
+	json(w, 200, out)
+}
+
+func (a *api) contestSubmissions(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	user := a.principalID(r)
+	permission := "can_view"
+	if r.URL.Query().Get("scope") == "all" {
+		permission = "can_manage"
+		user = ""
+	}
+	if !a.requireObject(w, r, permission, "contest", id) {
+		return
+	}
+	after := r.URL.Query().Get("after")
+	if after != "" && !uuidRE.MatchString(after) {
+		problemErr(w, r, 422, "invalid_id", "expected a UUID cursor")
+		return
+	}
+	items, next, err := a.submissionManager().ListContest(r.Context(), id, user, after)
+	if err != nil {
+		a.failure(w, r, err)
+		return
+	}
+	json(w, 200, map[string]any{"items": items, "next": next})
 }
 
 func (a *api) createMaterial(w http.ResponseWriter, r *http.Request) {

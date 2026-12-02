@@ -1,18 +1,58 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
-import { RouterLink } from 'vue-router'
+import { onMounted, ref } from 'vue'
+import { RouterLink, useRouter } from 'vue-router'
 import { api } from '../api/client'
-import type { Course, Contest, Problem, Page } from '../api/types'
-const props = defineProps<{ kind: 'course' | 'contest' | 'problem' }>()
-const items = ref<(Course | Contest | Problem)[]>([])
-const loading = ref(true); const error = ref('')
-const singular = computed(() => props.kind[0].toUpperCase() + props.kind.slice(1))
-async function load() { loading.value = true; error.value = ''; try { const data = await api<Page<Course | Contest | Problem>>(`/${props.kind}s`); items.value = data.items } catch (e) { error.value = e instanceof Error ? e.message : 'Could not load items' } finally { loading.value = false } }
-watch(() => props.kind, load); onMounted(load)
+import type { Course, Page } from '../api/types'
+import TermButton from '../components/termui/TermButton.vue'
+
+const props = defineProps<{ discover?: boolean }>()
+const router = useRouter()
+const courses = ref<Course[]>([])
+const next = ref('')
+const busy = ref(false)
+const error = ref('')
+
+async function load() {
+  busy.value = true
+  error.value = ''
+  try {
+    const query = new URLSearchParams({ scope: props.discover ? 'open' : 'mine', after: next.value })
+    const page = await api<Page<Course>>(`/courses?${query}`)
+    courses.value.push(...page.items)
+    next.value = page.next ?? ''
+  } catch (cause) {
+    error.value = (cause as Error).message
+  } finally { busy.value = false }
+}
+
+async function register(id: string) {
+  busy.value = true
+  error.value = ''
+  try {
+    await api(`/courses/${id}/register`, { method: 'POST' })
+    await router.push(`/courses/${id}`)
+  } catch (cause) {
+    error.value = (cause as Error).message
+  } finally { busy.value = false }
+}
+
+onMounted(load)
 </script>
+
 <template>
-  <section class="page-head"><p class="eyebrow">CATALOG / {{ kind.toUpperCase() }}</p><h1>{{ singular }}s</h1><p>Browse {{ kind }} content available to your account.</p></section>
-  <p v-if="error" class="notice">{{ error }}</p><p v-else-if="loading" class="muted">Loading {{ kind }}s…</p>
-  <div v-else-if="!items.length" class="empty-state"><span class="empty-symbol">○</span><div><h3>No {{ kind }}s found</h3><p>There are no items available in this catalog.</p></div></div>
-  <div v-else class="catalog-list"><RouterLink v-for="item in items" :key="item.id" :to="`/${kind}s/${item.id}`" class="catalog-row"><span class="catalog-icon">{{ kind === 'course' ? 'C' : kind === 'contest' ? 'T' : 'P' }}</span><div><strong>{{ item.title }}</strong><p>{{ item.description || 'No description' }}</p></div><span class="status">{{ 'status' in item ? item.status : item.can_manage ? 'MANAGED' : 'AVAILABLE' }}</span><span>↗</span></RouterLink></div>
+  <section class="page-head"><h1>{{ discover ? 'Find course' : 'My courses' }}</h1></section>
+  <p v-if="error" class="notice" role="alert">{{ error }}</p>
+  <div class="catalog-list">
+    <div v-for="course in courses" :key="course.id" class="catalog-row">
+      <span class="catalog-icon" aria-hidden="true">C</span>
+      <div>
+        <strong v-if="discover">{{ course.title }}</strong>
+        <RouterLink v-else :to="`/courses/${course.id}`"><strong>{{ course.title }}</strong></RouterLink>
+        <p>{{ course.description }}</p>
+      </div>
+      <TermButton v-if="discover" :disabled="busy" @click="register(course.id)">Register</TermButton>
+    </div>
+  </div>
+  <p v-if="!busy && !error && !courses.length" class="muted">{{ discover ? 'No open courses.' : 'You have no registered courses.' }}</p>
+  <TermButton v-if="next" :disabled="busy" @click="load">Load more</TermButton>
 </template>

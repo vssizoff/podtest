@@ -13,6 +13,7 @@ const router = useRouter()
 const kind = ref('courses')
 const title = ref('')
 const description = ref('')
+const openRegistration = ref(false)
 const createError = ref('')
 const creating = ref(false)
 
@@ -22,7 +23,7 @@ async function create() {
   createError.value = ''
   const collection = kind.value
   try {
-    const { id } = await api<{ id: string }>(`/${collection}`, { method: 'POST', body: JSON.stringify({ title: title.value, description: description.value }) })
+    const { id } = await api<{ id: string }>(`/${collection}`, { method: 'POST', body: JSON.stringify({ title: title.value, description: description.value, ...(collection === 'courses' ? { open_registration: openRegistration.value } : {}) }) })
     await router.push(`/${collection}/${id}`)
   } catch (cause) {
     createError.value = cause instanceof Error ? cause.message : 'Could not create resource'
@@ -54,6 +55,7 @@ async function inspect() {
     <label class="term-field"><span>Resource type</span><select v-model="kind" :disabled="creating"><option value="courses">Course</option><option value="contests">Contest</option><option value="problems">Problem</option></select></label>
     <label class="term-field"><span>Title</span><input v-model="title" maxlength="200" required :disabled="creating"></label>
     <label class="term-field"><span>Description</span><textarea v-model="description" rows="3" :disabled="creating" /></label>
+    <label v-if="kind === 'courses'"><input v-model="openRegistration" type="checkbox" :disabled="creating"> Allow registration</label>
     <TermButton variant="primary" type="submit" :disabled="creating || !title.trim()">Create</TermButton>
     <p v-if="createError" class="notice" role="alert">{{ createError }}</p>
   </form>

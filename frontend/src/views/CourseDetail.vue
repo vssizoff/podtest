@@ -47,19 +47,33 @@ async function attach() {
     error.value = cause instanceof Error ? cause.message : 'Could not link contest'
   } finally { busy.value = false }
 }
+
+async function saveRegistration() {
+  const item = course.value
+  if (!item) return
+  busy.value = true
+  error.value = ''
+  try {
+    const next = !item.open_registration
+    await api(path, { method: 'PATCH', body: JSON.stringify({ title: item.title, description: item.description, open_registration: next }) })
+    item.open_registration = next
+  } catch (cause) { error.value = (cause as Error).message }
+  finally { busy.value = false }
+}
 </script>
 
 <template>
   <RouterLink to="/courses">← Courses</RouterLink>
   <section v-if="course" class="page-head">
     <p class="eyebrow">COURSE</p><h1>{{ course.title }}</h1><p>{{ course.description }}</p>
+    <TermButton v-if="course.can_manage" :disabled="busy" @click="saveRegistration">{{ course.open_registration ? 'Close registration' : 'Open registration' }}</TermButton>
   </section>
   <p v-if="error" class="notice" role="alert">{{ error }}</p>
   <p v-if="busy" class="muted">Loading…</p>
   <section v-if="course" class="section-band">
     <h2>Contests</h2>
     <div v-if="contests.length" class="catalog-list">
-      <RouterLink v-for="contest in contests" :key="contest.id" :to="`/contests/${contest.id}`" class="catalog-row">
+      <RouterLink v-for="contest in contests" :key="contest.id" :to="{ path: `/contests/${contest.id}`, query: { course: course.id } }" class="catalog-row">
         <span class="catalog-icon">T</span><div><strong>{{ contest.title }}</strong><p>{{ contest.description }}</p></div><span class="status">{{ contest.status }}</span><span>↗</span>
       </RouterLink>
     </div>

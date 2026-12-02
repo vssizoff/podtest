@@ -14,12 +14,12 @@ export const router = createRouter({
   routes: [
     { path: '/', component: AppShell, children: [
       { path: '', component: Overview },
-      { path: 'courses', component: Collection, props: { kind: 'course' } },
-      { path: 'contests', component: Collection, props: { kind: 'contest' } },
-      { path: 'problems', component: Collection, props: { kind: 'problem' } },
+      { path: 'courses', component: Collection },
+      { path: 'find-course', component: Collection, props: { discover: true } },
       { path: 'courses/:id', component: CourseDetail },
       { path: 'problems/:id', component: ProblemDetail },
       { path: 'contests/:id', component: ContestView },
+      { path: 'contests/:id/section/:section', component: ContestView },
       { path: 'contests/:id/problems/:problemId', component: ProblemView },
       { path: 'authoring', component: Authoring },
     ] },

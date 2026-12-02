@@ -58,6 +58,7 @@ type Language struct {
 type Statement struct {
 	Locale string `json:"locale"`
 	Source string `json:"source,omitempty"`
+	Format string `json:"format"`
 	statement.Document
 }
 
@@ -94,7 +95,7 @@ func (m Manager) Create(ctx context.Context, id string, in RevisionInput) (out R
 			if res.RowsAffected() == 0 {
 				return ErrInvalid
 			}
-			if _, err := tx.Exec(ctx, `INSERT INTO problem_statements SELECT $1,locale,source,rendered_html,renderer_version,digest FROM problem_statements WHERE revision_id=$2`, out.ID, in.CloneFrom); err != nil {
+			if _, err := tx.Exec(ctx, `INSERT INTO problem_statements(revision_id,locale,source,rendered_html,renderer_version,digest,format) SELECT $1,locale,source,rendered_html,renderer_version,digest,format FROM problem_statements WHERE revision_id=$2`, out.ID, in.CloneFrom); err != nil {
 				return err
 			}
 			if _, err := tx.Exec(ctx, `INSERT INTO problem_revision_languages SELECT $1,language_id,build_command,run_command,containerfile_artifact_id FROM problem_revision_languages WHERE revision_id=$2`, out.ID, in.CloneFrom); err != nil {
@@ -117,7 +118,7 @@ func draft(ctx context.Context, tx pgx.Tx, problem, rev string) error {
 	return nil
 }
 func (m Manager) Statements(ctx context.Context, problem, rev string) ([]Statement, error) {
-	rows, err := m.Pool.Query(ctx, `SELECT s.locale,s.source,s.rendered_html,s.digest,s.renderer_version FROM problem_statements s JOIN problem_revisions r ON r.id=s.revision_id WHERE r.id=$1 AND r.problem_id=$2 ORDER BY s.locale`, rev, problem)
+	rows, err := m.Pool.Query(ctx, `SELECT s.locale,s.source,s.rendered_html,s.digest,s.renderer_version,s.format FROM problem_statements s JOIN problem_revisions r ON r.id=s.revision_id WHERE r.id=$1 AND r.problem_id=$2 ORDER BY s.locale`, rev, problem)
 	if err != nil {
 		return nil, err
 	}
@@ -125,18 +126,35 @@ func (m Manager) Statements(ctx context.Context, problem, rev string) ([]Stateme
 	out := []Statement{}
 	for rows.Next() {
 		var s Statement
-		if err = rows.Scan(&s.Locale, &s.Source, &s.HTML, &s.Digest, &s.RendererVersion); err != nil {
+		if err = rows.Scan(&s.Locale, &s.Source, &s.HTML, &s.Digest, &s.RendererVersion, &s.Format); err != nil {
 			return nil, err
 		}
 		out = append(out, s)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	for i := range out {
+		if out[i].RendererVersion == "polygon-text-v1" && out[i].Format == "markdown" && !strings.HasPrefix(out[i].Source, "The original Polygon package is retained for inspection.") {
+			out[i].Format = "polygon_latex"
+		}
+		if out[i].RendererVersion == "polygon-text-v1" && out[i].Format == "polygon_latex" && m.Renderer != nil {
+			if rendered, err := m.Renderer.Render(ctx, "polygon_latex", out[i].Source); err == nil {
+				out[i].HTML = rendered.HTML
+			}
+		}
+	}
+	return out, nil
 }
-func (m Manager) SetStatement(ctx context.Context, problem, rev, locale, source string) (Statement, error) {
+func (m Manager) SetStatement(ctx context.Context, problem, rev, locale, source, format string) (Statement, error) {
 	if !localePattern.MatchString(locale) || strings.TrimSpace(source) == "" {
 		return Statement{}, ErrInvalid
 	}
-	rendered, err := m.Renderer.Render(ctx, "markdown", source)
+	if format == "" {
+		format = "markdown"
+	}
+	rendered, err := m.Renderer.Render(ctx, format, source)
 	if err != nil {
 		return Statement{}, err
 	}
@@ -144,10 +162,10 @@ func (m Manager) SetStatement(ctx context.Context, problem, rev, locale, source 
 		if err := draft(ctx, tx, problem, rev); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `INSERT INTO problem_statements(revision_id,locale,source,rendered_html,renderer_version,digest) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(revision_id,locale) DO UPDATE SET source=excluded.source,rendered_html=excluded.rendered_html,renderer_version=excluded.renderer_version,digest=excluded.digest`, rev, locale, source, rendered.HTML, rendered.RendererVersion, rendered.Digest)
+		_, err := tx.Exec(ctx, `INSERT INTO problem_statements(revision_id,locale,source,rendered_html,renderer_version,digest,format) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(revision_id,locale) DO UPDATE SET source=excluded.source,rendered_html=excluded.rendered_html,renderer_version=excluded.renderer_version,digest=excluded.digest,format=excluded.format`, rev, locale, source, rendered.HTML, rendered.RendererVersion, rendered.Digest, format)
 		return err
 	})
-	return Statement{locale, source, rendered}, err
+	return Statement{locale, source, format, rendered}, err
 }
 func (m Manager) SetLanguage(ctx context.Context, problem, rev, code string) error {
 	return db.Tx(ctx, m.Pool, func(tx pgx.Tx) error {
@@ -474,12 +492,14 @@ func (m Manager) Switch(ctx context.Context, user, contest, cp, revision string)
 }
 
 type ContestProblemSettings struct {
-	SubmissionLimit   *int   `json:"submission_limit"`
-	VerdictVisibility string `json:"verdict_visibility"`
+	MaxScore          *string `json:"max_score"`
+	SubmissionLimit   *int    `json:"submission_limit"`
+	VerdictVisibility string  `json:"verdict_visibility"`
 }
 
 func (m Manager) Configure(ctx context.Context, user, contest, cp, revision string, settings *ContestProblemSettings) error {
 	if settings != nil && ((settings.SubmissionLimit != nil && *settings.SubmissionLimit < 1) ||
+		(settings.MaxScore != nil && !scoreRE.MatchString(*settings.MaxScore)) ||
 		(settings.VerdictVisibility != "hidden" && settings.VerdictVisibility != "summary" && settings.VerdictVisibility != "tests")) {
 		return ErrInvalid
 	}
@@ -489,7 +509,7 @@ func (m Manager) Configure(ctx context.Context, user, contest, cp, revision stri
 			return err
 		}
 		if settings != nil {
-			if _, err := tx.Exec(ctx, `UPDATE contest_problems SET submission_limit=$2,verdict_visibility=$3 WHERE id=$1`, id, settings.SubmissionLimit, settings.VerdictVisibility); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE contest_problems SET submission_limit=$2,verdict_visibility=$3,max_score=coalesce($4::text::numeric,max_score) WHERE id=$1`, id, settings.SubmissionLimit, settings.VerdictVisibility, settings.MaxScore); err != nil {
 				return err
 			}
 		}

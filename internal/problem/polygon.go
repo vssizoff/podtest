@@ -13,6 +13,7 @@ import (
 	"podtest/internal/authorization"
 	"podtest/internal/contestlimit"
 	"podtest/internal/db"
+	"podtest/internal/statement"
 )
 
 const MaxPolygonBytes = 64 << 20
@@ -52,6 +53,24 @@ func (m Manager) ImportPolygon(ctx context.Context, auth *authorization.Manager,
 		}
 	}
 	meta.Source = fmt.Sprintf("%x", sha256.Sum256(data))
+	source, locale := polygonStatement(files, title)
+	format := "polygon_latex"
+	if !out.Report.Compatible && source == title {
+		source = "The original Polygon package is retained for inspection. This revision is not executable: " + reason
+		format = "markdown"
+	}
+	renderer := m.Renderer
+	if renderer == nil {
+		renderer = statement.NewRenderer()
+	}
+	document, err := renderer.Render(ctx, format, source)
+	if err != nil {
+		document = statement.Document{
+			HTML:            "<div style=\"white-space:pre-wrap\">" + html.EscapeString(source) + "</div>",
+			RendererVersion: "polygon-text-v1",
+		}
+		document.Digest = fmt.Sprintf("%x", sha256.Sum256([]byte(document.HTML)))
+	}
 	manifest, err := json.Marshal(meta)
 	if err != nil {
 		return out, err
@@ -81,16 +100,13 @@ func (m Manager) ImportPolygon(ctx context.Context, auth *authorization.Manager,
 		} else if out.Report.Compatible && tag.RowsAffected() != int64(len(languages)) {
 			return fmt.Errorf("Polygon execution languages are not registered")
 		}
-		source, locale := "The original Polygon package is retained for inspection. This revision is not executable: "+reason, "en"
 		if out.Report.Compatible {
-			source, locale = polygonPlainStatement(files, title)
 			ref, err = m.Artifacts.PutTx(ctx, tx, user, "revision-bundle", "application/x-tar", bundle)
 			if err != nil {
 				return err
 			}
 		}
-		rendered := "<p>" + strings.ReplaceAll(html.EscapeString(source), "\n", "<br>") + "</p>"
-		if _, err = tx.Exec(ctx, `INSERT INTO problem_statements(revision_id,locale,source,rendered_html,renderer_version,digest) VALUES($1,$2,$3,$4,'polygon-text-v1',$5)`, out.RevisionID, locale, source, rendered, fmt.Sprintf("%x", sha256.Sum256([]byte(rendered)))); err != nil {
+		if _, err = tx.Exec(ctx, `INSERT INTO problem_statements(revision_id,locale,source,rendered_html,renderer_version,digest,format) VALUES($1,$2,$3,$4,$5,$6,$7)`, out.RevisionID, locale, source, document.HTML, document.RendererVersion, document.Digest, format); err != nil {
 			return err
 		}
 		if _, err = tx.Exec(ctx, `UPDATE problem_revisions SET bundle_artifact_id=$2,digest=$3,manifest=$4,status='published',published_at=now() WHERE id=$1`, out.RevisionID, ref.ID, ref.Digest, manifest); err != nil {
@@ -116,7 +132,7 @@ func (m Manager) ImportPolygon(ctx context.Context, auth *authorization.Manager,
 	return out, err
 }
 
-func polygonPlainStatement(files map[string][]byte, title string) (string, string) {
+func polygonStatement(files map[string][]byte, title string) (string, string) {
 	for _, lang := range []struct{ name, locale string }{{"russian", "ru"}, {"english", "en"}} {
 		parts := []string{title}
 		for _, name := range []string{"legend", "input", "output", "notes"} {

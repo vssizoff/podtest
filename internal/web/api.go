@@ -68,6 +68,7 @@ func Router(pool *pgxpool.Pool, sessions *auth.Sessions, authz *authorization.Ma
 			p.Patch("/courses/{id}", a.update("course"))
 			p.Delete("/courses/{id}", a.archive("course"))
 			p.Get("/courses/{id}/contests", a.courseContests)
+			p.Post("/courses/{id}/register", a.registerCourse)
 			p.Post("/courses/{id}/contests", a.courseAddContest)
 			p.Delete("/courses/{id}/contests/{contestId}", a.courseRemoveContest)
 			p.Get("/courses/{id}/members", a.listRoles("course"))
@@ -79,6 +80,9 @@ func Router(pool *pgxpool.Pool, sessions *auth.Sessions, authz *authorization.Ma
 			p.Patch("/contests/{id}", a.update("contest"))
 			p.Delete("/contests/{id}", a.archive("contest"))
 			p.Get("/contests/{id}/settings", a.getSettings)
+			p.Get("/contests/{id}/course", a.contestCourse)
+			p.Get("/contests/{id}/progress", a.contestProgress)
+			p.Get("/contests/{id}/submissions", a.contestSubmissions)
 			p.Patch("/contests/{id}/settings", a.setSettings)
 			p.Post("/contests/{id}/problems/import/polygon", a.importContestPolygon)
 			p.Get("/contests/{id}/participants", a.participants)
@@ -249,7 +253,14 @@ func (a *api) me(w http.ResponseWriter, r *http.Request) {
 }
 func (a *api) list(typ string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		page, err := a.catalog.List(r.Context(), a.principal(r).ID, typ, r.URL.Query().Get("after"))
+		query := r.URL.Query()
+		var page catalog.Page
+		var err error
+		if scope := query.Get("scope"); typ == "course" && (scope == "mine" || scope == "open") {
+			page, err = a.catalog.CourseDirectory(r.Context(), a.principalID(r), query.Get("after"), scope == "open")
+		} else {
+			page, err = a.catalog.List(r.Context(), a.principalID(r), typ, query.Get("after"))
+		}
 		if err != nil {
 			a.failure(w, r, err)
 			return

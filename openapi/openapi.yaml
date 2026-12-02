@@ -227,6 +227,12 @@ paths:
       operationId: removeCourseContest
       security: [{ SessionCookie: [], CSRF: [] }]
       responses: { '204': { description: Unlinked; histories preserved } }
+  /courses/{id}/register:
+    parameters: [{ $ref: '#/components/parameters/ID' }]
+    post:
+      operationId: registerCourse
+      security: [{ SessionCookie: [], CSRF: [] }]
+      responses: { '204': { description: Registered } }
   /contests:
     get:
       operationId: listContests
@@ -251,6 +257,21 @@ paths:
       operationId: archiveContest
       security: [{ SessionCookie: [], CSRF: [] }]
       responses: { '204': { description: Archived } }
+  /contests/{id}/course:
+    parameters: [{ $ref: '#/components/parameters/ID' }]
+    get:
+      operationId: contestCourse
+      responses: { '200': { description: Course contest navigation } }
+  /contests/{id}/progress:
+    parameters: [{ $ref: '#/components/parameters/ID' }]
+    get:
+      operationId: contestProgress
+      responses: { '200': { description: Participant task progress } }
+  /contests/{id}/submissions:
+    parameters: [{ $ref: '#/components/parameters/ID' }]
+    get:
+      operationId: contestSubmissions
+      responses: { '200': { description: Contest submissions } }
   /contests/{id}/settings:
     parameters: [{ $ref: '#/components/parameters/ID' }]
     get:
@@ -372,6 +393,7 @@ paths:
                   required: [verdict_visibility]
                   properties:
                     submission_limit: { type: [integer, 'null'], minimum: 1 }
+                    max_score: { type: string }
                     verdict_visibility: { enum: [hidden, summary, tests] }
       responses: { '204': { description: Revision switched explicitly } }
     delete:
@@ -665,7 +687,7 @@ components:
       required: true
       content:
         application/json:
-          schema: { type: object, required: [title], properties: { title: { type: string, minLength: 1, maxLength: 200 }, description: { type: string, maxLength: 16000 } } }
+          schema: { type: object, required: [title], properties: { title: { type: string, minLength: 1, maxLength: 200 }, description: { type: string, maxLength: 16000 }, open_registration: { type: boolean } } }
   responses:
     Error:
       description: Structured API error

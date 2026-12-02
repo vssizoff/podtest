@@ -21,7 +21,10 @@ func (m Manager) RemoveParticipant(ctx context.Context, actor, contest, user str
 		return err
 	}
 	return db.Tx(ctx, m.Pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `UPDATE contest_participants SET status='inactive' WHERE contest_id=$1 AND user_id=$2 AND status='active'`, contest, user); err != nil {
+		if err := lockContest(ctx, tx, contest); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE contest_participants SET direct_registration=false,status=CASE WHEN course_contest_student($1,$2) THEN 'active' ELSE 'inactive' END WHERE contest_id=$1 AND user_id=$2`, contest, user); err != nil {
 			return err
 		}
 		if err := authorization.Enqueue(ctx, tx, authorization.Tuple{User: "user:" + user, Relation: "participant", Object: "contest:" + contest}, true); err != nil {
@@ -38,12 +41,24 @@ func (m Manager) Link(ctx context.Context, user, course, contest string, positio
 		return err
 	}
 	return db.Tx(ctx, m.Pool, func(tx pgx.Tx) error {
+		if err := lockCourse(ctx, tx, course); err != nil {
+			return err
+		}
+		if err := lockContest(ctx, tx, contest); err != nil {
+			return err
+		}
 		if remove {
 			if _, err := tx.Exec(ctx, `DELETE FROM course_contests WHERE course_id=$1 AND contest_id=$2`, course, contest); err != nil {
 				return err
 			}
+			if err := dropCourseParticipants(ctx, tx, contest); err != nil {
+				return err
+			}
 		} else {
 			if _, err := tx.Exec(ctx, `INSERT INTO course_contests(course_id,contest_id,position) VALUES($1,$2,$3) ON CONFLICT(course_id,contest_id) DO UPDATE SET position=excluded.position`, course, contest, position); err != nil {
+				return err
+			}
+			if err := enrollCourseStudents(ctx, tx, course, contest, ""); err != nil {
 				return err
 			}
 		}
@@ -74,6 +89,25 @@ func (m Manager) CourseContests(ctx context.Context, user, course string) ([]Ite
 		out = append(out, item.dto(false))
 	}
 	return out, nil
+}
+
+func (m Manager) RegisterCourse(ctx context.Context, user, course string) error {
+	return db.Tx(ctx, m.Pool, func(tx pgx.Tx) error {
+		var open, registered bool
+		if err := tx.QueryRow(ctx, `SELECT open_registration, EXISTS (SELECT FROM course_memberships WHERE course_id=$1 AND user_id=$2 AND role='student') FROM courses WHERE id=$1 AND archived_at IS NULL FOR UPDATE`, course, user).Scan(&open, &registered); err != nil {
+			return err
+		}
+		if registered {
+			return nil
+		}
+		if !open {
+			return ErrDenied
+		}
+		if err := setStudent(ctx, tx, course, user, false); err != nil {
+			return err
+		}
+		return db.Audit(ctx, tx, user, "course.register", course)
+	})
 }
 
 type Settings struct {
@@ -158,7 +192,7 @@ func (m Manager) Register(ctx context.Context, actor, contest, user string, self
 		if err := contestlimit.CheckActivation(ctx, tx, contest, user); err != nil {
 			return err
 		}
-		if _, err = tx.Exec(ctx, `INSERT INTO contest_participants(contest_id,user_id) VALUES($1,$2) ON CONFLICT(contest_id,user_id) DO UPDATE SET status='active'`, contest, user); err != nil {
+		if _, err = tx.Exec(ctx, `INSERT INTO contest_participants(contest_id,user_id) VALUES($1,$2) ON CONFLICT(contest_id,user_id) DO UPDATE SET status='active',direct_registration=true`, contest, user); err != nil {
 			return err
 		}
 		if err = tx.QueryRow(ctx, `INSERT INTO authorization_outbox(subject,relation,object) VALUES($1,$2,$3) RETURNING id`, grant.User, grant.Relation, grant.Object).Scan(&grantID); err != nil {
@@ -186,6 +220,15 @@ func (m Manager) Role(ctx context.Context, actor, typ, id, user, role string, re
 		return ErrSettings
 	}
 	return db.Tx(ctx, m.Pool, func(tx pgx.Tx) error {
+		if typ == "course" && role == "student" {
+			if err := lockCourse(ctx, tx, id); err != nil {
+				return err
+			}
+			if err := setStudent(ctx, tx, id, user, remove); err != nil {
+				return err
+			}
+			return db.Audit(ctx, tx, actor, typ+".role", id)
+		}
 		if typ == "contest" && role == "manager" && remove {
 			var owner string
 			if err := tx.QueryRow(ctx, `SELECT created_by FROM contests WHERE id=$1`, id).Scan(&owner); err != nil {
@@ -208,4 +251,74 @@ func (m Manager) Role(ctx context.Context, actor, typ, id, user, role string, re
 		}
 		return db.Audit(ctx, tx, actor, typ+".role", id)
 	})
+}
+
+func lockCourse(ctx context.Context, tx pgx.Tx, id string) error {
+	var found string
+	return tx.QueryRow(ctx, `SELECT id FROM courses WHERE id=$1 AND archived_at IS NULL FOR UPDATE`, id).Scan(&found)
+}
+
+func lockContest(ctx context.Context, tx pgx.Tx, id string) error {
+	var found string
+	return tx.QueryRow(ctx, `SELECT id FROM contests WHERE id=$1 AND archived_at IS NULL FOR UPDATE`, id).Scan(&found)
+}
+
+func lockCourseContests(ctx context.Context, tx pgx.Tx, course string) ([]string, error) {
+	rows, err := tx.Query(ctx, `SELECT c.id FROM contests c JOIN course_contests l ON l.contest_id=c.id WHERE l.course_id=$1 AND c.archived_at IS NULL ORDER BY c.id FOR UPDATE OF c`, course)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+func setStudent(ctx context.Context, tx pgx.Tx, course, user string, remove bool) error {
+	contests, err := lockCourseContests(ctx, tx, course)
+	if err != nil {
+		return err
+	}
+	if remove {
+		if _, err := tx.Exec(ctx, `DELETE FROM course_memberships WHERE course_id=$1 AND user_id=$2 AND role='student'`, course, user); err != nil {
+			return err
+		}
+		for _, contest := range contests {
+			if err := dropCourseParticipants(ctx, tx, contest); err != nil {
+				return err
+			}
+		}
+		return authorization.Enqueue(ctx, tx, authorization.Tuple{User: "user:" + user, Relation: "student", Object: "course:" + course}, true)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO course_memberships(course_id,user_id,role) VALUES($1,$2,'student') ON CONFLICT DO NOTHING`, course, user); err != nil {
+		return err
+	}
+	for _, contest := range contests {
+		if err := enrollCourseStudents(ctx, tx, course, contest, user); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func dropCourseParticipants(ctx context.Context, tx pgx.Tx, contest string) error {
+	_, err := tx.Exec(ctx, `UPDATE contest_participants SET status='inactive' WHERE contest_id=$1 AND status='active' AND NOT direct_registration AND NOT course_contest_student(contest_id,user_id)`, contest)
+	return err
+}
+
+func enrollCourseStudents(ctx context.Context, tx pgx.Tx, course, contest, onlyUser string) error {
+	rows, err := tx.Query(ctx, `SELECT m.user_id FROM course_memberships m WHERE m.course_id=$1 AND m.role='student' AND (NULLIF($2,'') IS NULL OR m.user_id=NULLIF($2,'')::uuid) AND NOT EXISTS (SELECT FROM contest_participants p WHERE p.contest_id=$3 AND p.user_id=m.user_id AND p.status='active')`, course, onlyUser, contest)
+	if err != nil {
+		return err
+	}
+	users, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil || len(users) == 0 {
+		return err
+	}
+	var active int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM contest_participants WHERE contest_id=$1 AND status='active'`, contest).Scan(&active); err != nil {
+		return err
+	}
+	if active+len(users) > contestlimit.Participants {
+		return contestlimit.ErrParticipants
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO contest_participants(contest_id,user_id,direct_registration) SELECT $1,id::uuid,false FROM unnest($2::text[]) AS x(id) ON CONFLICT(contest_id,user_id) DO UPDATE SET status='active',direct_registration=false`, contest, users)
+	return err
 }

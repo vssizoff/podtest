@@ -29,6 +29,12 @@ type Submission struct {
 	RevisionID  string    `json:"problem_revision_id"`
 	SubmittedAt time.Time `json:"submitted_at"`
 	Language    string    `json:"language"`
+	State       string    `json:"submission_state,omitempty"`
+}
+type ContestSubmission struct {
+	Submission
+	Participant string `json:"participant"`
+	TaskTitle   string `json:"task_title"`
 }
 type Attempt struct {
 	ID            string            `json:"id"`
@@ -189,10 +195,16 @@ func (s Submissions) rejudge(ctx context.Context, user, id, revision string, pin
 	return
 }
 
-const submissionSelect = `SELECT s.id,s.contest_id,s.contest_problem_id,s.problem_revision_id,s.submitted_at,l.code FROM submissions s JOIN languages l ON l.id=s.language_id `
+const submissionSelect = `SELECT s.id,s.contest_id,s.contest_problem_id,s.problem_revision_id,s.submitted_at,l.code,CASE
+	WHEN a.status IN ('waiting','queued','assigned','running','recovery') THEN 'pending'
+	WHEN a.status='finished' AND a.base_score=0 THEN 'zero'
+	WHEN a.status='finished' AND a.base_score>=cp.max_score THEN 'full'
+	ELSE '' END
+	FROM submissions s JOIN languages l ON l.id=s.language_id JOIN contest_problems cp ON cp.id=s.contest_problem_id
+	LEFT JOIN LATERAL (SELECT status,base_score FROM judging_attempts WHERE submission_id=s.id ORDER BY attempt_number DESC LIMIT 1) a ON true `
 
 func (s Submissions) Get(ctx context.Context, id string) (out Submission, err error) {
-	err = s.Pool.QueryRow(ctx, submissionSelect+`WHERE s.id=$1`, id).Scan(&out.ID, &out.ContestID, &out.ProblemID, &out.RevisionID, &out.SubmittedAt, &out.Language)
+	err = s.Pool.QueryRow(ctx, submissionSelect+`WHERE s.id=$1`, id).Scan(&out.ID, &out.ContestID, &out.ProblemID, &out.RevisionID, &out.SubmittedAt, &out.Language, &out.State)
 	return
 }
 func (s Submissions) List(ctx context.Context, user, contest, cp string) ([]Submission, error) {
@@ -216,6 +228,29 @@ func (s Submissions) ListTask(ctx context.Context, contest, cp, after string) ([
 		next = items[99].ID
 	}
 	return items, next, err
+}
+
+func (s Submissions) ListContest(ctx context.Context, contest, user, after string) ([]ContestSubmission, string, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT s.id,s.contest_id,s.contest_problem_id,s.problem_revision_id,s.submitted_at,l.code,CASE
+	 WHEN a.status IN ('waiting','queued','assigned','running','recovery') THEN 'pending'
+	 WHEN a.status='finished' AND a.base_score=0 THEN 'zero'
+	 WHEN a.status='finished' AND a.base_score>=cp.max_score THEN 'full' ELSE '' END,u.display_name,p.title
+	 FROM submissions s JOIN languages l ON l.id=s.language_id JOIN users u ON u.id=s.submitted_by JOIN problems p ON p.id=s.problem_id
+	 JOIN contest_problems cp ON cp.id=s.contest_problem_id LEFT JOIN LATERAL (SELECT status,base_score FROM judging_attempts WHERE submission_id=s.id ORDER BY attempt_number DESC LIMIT 1) a ON true
+	 WHERE s.contest_id=$1 AND (NULLIF($2,'') IS NULL OR s.submitted_by=NULLIF($2,'')::uuid)
+	 AND (NULLIF($3,'') IS NULL OR (s.submitted_at,s.id)<(SELECT submitted_at,id FROM submissions WHERE id=NULLIF($3,'')::uuid AND contest_id=$1))
+	 ORDER BY s.submitted_at DESC,s.id DESC LIMIT 101`, contest, user, after)
+	if err != nil {
+		return nil, "", err
+	}
+	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (item ContestSubmission, err error) {
+		err = row.Scan(&item.ID, &item.ContestID, &item.ProblemID, &item.RevisionID, &item.SubmittedAt, &item.Language, &item.State, &item.Participant, &item.TaskTitle)
+		return
+	})
+	if len(items) > 100 {
+		return items[:100], items[99].ID, err
+	}
+	return items, "", err
 }
 
 func (s Submissions) list(ctx context.Context, query string, args ...any) ([]Submission, error) {

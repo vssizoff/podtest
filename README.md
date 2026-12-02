@@ -36,6 +36,8 @@ bash deploy/dev-invoker-config.sh
 sh deploy/up.sh --dev -p podtest-dev -f compose.dev-invoker.yaml
 ```
 
+После обновления Podman при ошибке `LibpodVersionMismatch` снова запустите `bash deploy/dev-invoker-config.sh` и выполните `systemctl --user restart podtest-dev-invoker.service`. Скрипт сверяет `libpod_api_version` с сервером по сокету из `invoker.json` и при необходимости обновляет это поле.
+
 На новом хосте установите `backend` и ReleaseSafe `podtest-invoker` в `$PODTEST_DEV_DIR/bin`. Invoker собирается с `-Dartifact-control=true -Dstandard-worker=true`; детали сборки и параметры `serve-standard` описаны в `docs/deployment.md` репозитория Invoker. Настройте два пользовательских unit: `podtest-dev-artifacts` запускает `backend invoker-artifacts`, а зависимый `podtest-dev-invoker` запускает `podtest-invoker serve-standard "$PODTEST_DEV_DIR/invoker.json"`. На текущем стенде оба unit установлены, а их `artifacts.env` и `invoker.env` находятся в `$PODTEST_DEV_DIR`.
 
 Backend использует настройки PostgreSQL и S3 из `deploy/dev.env` с адресами `127.0.0.1:15432` и `https://127.0.0.1:19000`. Для artifact control задайте `INVOKER_ARTIFACTS_ADDR=127.0.0.1:17443`, `INVOKER_TLS_CERT` и `INVOKER_TLS_KEY` из `backend.crt` и `backend.key`, `INVOKER_CLIENT_CA` и `SSL_CERT_FILE` из `ca.crt`. Invoker использует тот же адрес control, `invoker.crt` и `invoker.key` для mTLS, `ca.crt` для control и MinIO, `nats://127.0.0.1:14222` и зафиксированные локальные ID образов для Shell и JavaScript.

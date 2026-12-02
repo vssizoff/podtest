@@ -6,13 +6,14 @@ import type { Page, Problem } from '../api/types'
 import TermButton from '../components/termui/TermButton.vue'
 
 type Revision = { id: string; revision_number: number; status: string; execution_format: string; older_pins: number }
-type Statement = { locale: string; source?: string; html: string }
+type Statement = { locale: string; source?: string; html: string; format?: string }
 const path = `/problems/${String(useRoute().params.id)}`
 const problem = ref<Problem>()
 const revisions = ref<Revision[]>([])
 const revision = ref<Revision>()
 const statements = ref<Statement[]>([])
 const source = ref('')
+const statementFormat = ref('markdown')
 const file = ref<File>()
 const error = ref('')
 const message = ref('')
@@ -43,7 +44,9 @@ async function select(item: Revision) {
   const data = await api<Page<Statement>>(`${path}/revisions/${item.id}/statements`)
   revision.value = item
   statements.value = data.items
-  source.value = data.items.find(s => s.locale === 'en')?.source ?? ''
+  const english = data.items.find(s => s.locale === 'en')
+  source.value = english?.source ?? ''
+  statementFormat.value = english?.format ?? 'markdown'
   file.value = undefined
   packageFiles.value = []
   packageName.value = ''
@@ -100,7 +103,7 @@ const saveStatement = () => run(async () => {
   const item = revision.value
   if (!item) return
   const target = revisionPath(item)
-  const rendered = await api<Statement>(`${target}/statements/en`, { method: 'PUT', body: JSON.stringify({ source: source.value }) })
+  const rendered = await api<Statement>(`${target}/statements/en`, { method: 'PUT', body: JSON.stringify({ source: source.value, format: statementFormat.value }) })
   statements.value = [...statements.value.filter(s => s.locale !== 'en'), rendered]
   message.value = 'Statement saved.'
 })
@@ -134,7 +137,7 @@ const publish = () => run(async () => {
 </script>
 
 <template>
-  <RouterLink to="/problems">← Problems</RouterLink>
+  <RouterLink to="/authoring">← Workspace</RouterLink>
   <section v-if="problem" class="page-head">
     <p class="eyebrow">PROBLEM</p><h1>{{ problem.title }}</h1><p>{{ problem.description }}</p>
   </section>
@@ -157,7 +160,8 @@ const publish = () => run(async () => {
       <p v-if="revision.older_pins" class="muted">{{ revision.older_pins }} contest links still pin older revisions.</p>
       <template v-if="problem.can_manage && revision.status === 'draft'">
         <form class="editor-form compact-form" @submit.prevent="saveStatement">
-          <label class="term-field"><span>English statement (Markdown)</span><textarea v-model="source" rows="8" required :disabled="busy" /></label>
+          <label class="term-field"><span>Statement format</span><select v-model="statementFormat" :disabled="busy"><option value="markdown">Markdown</option><option value="latex">LaTeX formula</option><option value="polygon_latex">LaTeX with prose (Polygon)</option></select></label>
+          <label class="term-field"><span>English statement</span><textarea v-model="source" rows="8" required :disabled="busy" /></label>
           <TermButton type="submit" :disabled="busy || !source.trim()">Save statement</TermButton>
         </form>
         <div class="editor-form compact-form">

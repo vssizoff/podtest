@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"html"
 	"os"
 	"os/exec"
 	"strings"
@@ -41,9 +42,18 @@ func (r *Renderer) Render(ctx context.Context, format, source string) (Document,
 	switch format {
 	case "latex":
 		var err error
-		output, err = r.math(ctx, source, true)
+		output, err = r.math(ctx, source, "latex")
 		if err != nil {
 			return Document{}, err
+		}
+	case "polygon_latex":
+		output = "<div style=\"white-space:pre-wrap\">" + html.EscapeString(source) + "</div>"
+		if r.script != "" {
+			var err error
+			output, err = r.math(ctx, source, "polygon")
+			if err != nil {
+				return Document{}, err
+			}
 		}
 	case "markdown":
 		markdown := goldmark.New()
@@ -74,7 +84,7 @@ func (r *Renderer) Render(ctx context.Context, format, source string) (Document,
 		output = html.String()
 		if r.script != "" && strings.Contains(output, "$") {
 			var err error
-			output, err = r.math(ctx, output, false)
+			output, err = r.math(ctx, output, "markdown")
 			if err != nil {
 				return Document{}, err
 			}
@@ -85,7 +95,7 @@ func (r *Renderer) Render(ctx context.Context, format, source string) (Document,
 	sum := sha256.Sum256([]byte(Version + "\x00" + format + "\x00" + source))
 	return Document{output, hex.EncodeToString(sum[:]), Version}, nil
 }
-func (r *Renderer) math(ctx context.Context, source string, standalone bool) (string, error) {
+func (r *Renderer) math(ctx context.Context, source, mode string) (string, error) {
 	if r.script == "" {
 		return "", errors.New("math renderer unavailable")
 	}
@@ -96,10 +106,6 @@ func (r *Renderer) math(ctx context.Context, source string, standalone bool) (st
 		defer func() { <-r.slots }()
 	case <-ctx.Done():
 		return "", ctx.Err()
-	}
-	mode := "markdown"
-	if standalone {
-		mode = "latex"
 	}
 	cmd := exec.CommandContext(ctx, "node", "--max-old-space-size=96", r.script, mode)
 	cmd.Env = []string{"NODE_ENV=production"}

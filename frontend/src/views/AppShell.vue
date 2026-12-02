@@ -12,11 +12,17 @@ async function logout() { await session.logout(); await router.push('/') }
   <div class="app-frame">
     <header class="topbar">
       <RouterLink to="/" class="wordmark"><span class="mark">P</span><span>PODTEST</span></RouterLink>
-      <nav><RouterLink to="/courses">Courses</RouterLink><RouterLink to="/contests">Contests</RouterLink><RouterLink to="/problems">Problems</RouterLink><RouterLink to="/authoring">Workspace</RouterLink></nav>
+      <nav><RouterLink to="/">Home</RouterLink><RouterLink to="/find-course">Find course</RouterLink><RouterLink to="/authoring">Workspace</RouterLink></nav>
       <div v-if="session.user" class="account"><span class="avatar">{{ initials }}</span><span class="account-name">{{ session.user.display_name }}</span><TermButton @click="logout">Sign out</TermButton></div>
       <a v-else class="login-link" href="/auth/login">Sign in <span>↗</span></a>
     </header>
-    <main><RouterView :key="$route.path" /></main>
+    <main><RouterView :key="$route.fullPath" /></main>
     <footer><span>Podtest · programming laboratory</span><span>BUILD / VERIFY / REVIEW</span></footer>
   </div>
 </template>
+
+<style>
+.contest-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(9rem, 14rem); gap: clamp(.75rem, 3vw, 2rem); align-items: start; }
+.contest-layout > div { min-width: 0; }
+@media (max-width: 640px) { .contest-layout { grid-template-columns: minmax(0, 1fr); } }
+</style>
