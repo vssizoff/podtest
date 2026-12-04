@@ -24,11 +24,13 @@ type Item struct {
 	Description      string     `json:"description"`
 	CreatedAt        time.Time  `json:"created_at"`
 	CanManage        bool       `json:"can_manage"`
+	CanEdit          bool       `json:"can_edit,omitempty"`
 	Status           string     `json:"status,omitempty"`
 	StartsAt         *time.Time `json:"starts_at,omitempty"`
 	EndsAt           *time.Time `json:"ends_at,omitempty"`
 	OpenRegistration bool       `json:"open_registration,omitempty"`
 	Registered       bool       `json:"registered,omitempty"`
+	Hidden           bool       `json:"hidden,omitempty"`
 }
 type Input struct {
 	Title            string `json:"title"`
@@ -53,6 +55,18 @@ func (m Manager) Allowed(ctx context.Context, user, permission, typ, id string) 
 	}
 	if pending {
 		return false, authorization.ErrUnavailable
+	}
+	if typ == "contest" && permission != "can_manage" && permission != "can_edit" {
+		var hidden bool
+		if err := m.Pool.QueryRow(ctx, `SELECT COALESCE((SELECT hidden FROM contests WHERE id=$1),false)`, id).Scan(&hidden); err != nil {
+			return false, err
+		}
+		if hidden {
+			manager, err := m.Auth.Check(ctx, "user:"+user, "can_manage", "contest:"+id)
+			if err != nil || !manager || permission != "can_submit" {
+				return manager, err
+			}
+		}
 	}
 	if typ == "contest" && (permission == "can_view" || permission == "can_submit" || permission == "can_view_results") {
 		var student bool
@@ -79,6 +93,14 @@ func (m Manager) Require(ctx context.Context, user, permission, typ, id string) 
 	return nil
 }
 func (m Manager) List(ctx context.Context, user, typ, after string) (Page, error) {
+	return m.list(ctx, user, typ, after, false)
+}
+
+func (m Manager) ListWorkspace(ctx context.Context, user, typ, after string) (Page, error) {
+	return m.list(ctx, user, typ, after, true)
+}
+
+func (m Manager) list(ctx context.Context, user, typ, after string, workspace bool) (Page, error) {
 	k := kinds[typ]
 	rows, err := m.Pool.Query(ctx, `SELECT `+itemColumns(typ)+` FROM `+k.table+` WHERE archived_at IS NULL AND (NULLIF($1,'')::uuid IS NULL OR id>NULLIF($1,'')::uuid) ORDER BY id LIMIT 25`, after)
 	if err != nil {
@@ -89,19 +111,31 @@ func (m Manager) List(ctx context.Context, user, typ, after string) (Page, error
 		return Page{}, err
 	}
 	page := Page{Items: []Item{}}
+	permission := "can_view"
+	if workspace {
+		permission = "can_manage"
+		if typ == "problem" {
+			permission = "can_edit"
+		}
+	}
 	for _, item := range items {
-		allowed, err := m.Allowed(ctx, user, "can_view", typ, item.ID)
+		allowed, err := m.Allowed(ctx, user, permission, typ, item.ID)
 		if err != nil {
 			return Page{}, err
 		}
 		if !allowed {
 			continue
 		}
-		manager, err := m.Allowed(ctx, user, "can_manage", typ, item.ID)
-		if err != nil {
-			return Page{}, err
+		manager := permission == "can_manage"
+		if !manager {
+			manager, err = m.Allowed(ctx, user, "can_manage", typ, item.ID)
+			if err != nil {
+				return Page{}, err
+			}
 		}
-		page.Items = append(page.Items, item.dto(manager))
+		result := item.dto(manager)
+		result.CanEdit = typ == "problem" && (permission == "can_edit" || manager)
+		page.Items = append(page.Items, result)
 	}
 	if len(items) == 25 {
 		page.Next = items[len(items)-1].ID
@@ -109,7 +143,11 @@ func (m Manager) List(ctx context.Context, user, typ, after string) (Page, error
 	return page, nil
 }
 
-func (m Manager) CourseDirectory(ctx context.Context, user, after string, discover bool) (Page, error) {
+func (m Manager) CourseDirectory(ctx context.Context, user, after, scope string) (Page, error) {
+	if scope == "archived" {
+		return m.archivedCourses(ctx, user, after)
+	}
+	discover := scope == "open"
 	rows, err := m.Pool.Query(ctx, `SELECT id,title,description,created_at,open_registration FROM courses c
 		WHERE archived_at IS NULL AND id > COALESCE(NULLIF($2,'')::uuid,'00000000-0000-0000-0000-000000000000')
 		AND (CASE WHEN $3 THEN open_registration ELSE true END)
@@ -131,22 +169,43 @@ func (m Manager) CourseDirectory(ctx context.Context, user, after string, discov
 	return page, err
 }
 
+func (m Manager) archivedCourses(ctx context.Context, user, after string) (Page, error) {
+	rows, err := m.Pool.Query(ctx, `SELECT id,title,description,created_at FROM courses c
+		WHERE archived_at IS NOT NULL AND (NULLIF($2,'')::uuid IS NULL OR id>NULLIF($2,'')::uuid)
+		AND (open_registration OR EXISTS (SELECT FROM course_memberships m WHERE m.course_id=c.id AND m.user_id=$1) OR c.created_by=$1)
+		ORDER BY id LIMIT 26`, user, after)
+	if err != nil {
+		return Page{}, err
+	}
+	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (item Item, err error) {
+		err = row.Scan(&item.ID, &item.Title, &item.Description, &item.CreatedAt)
+		return
+	})
+	page := Page{Items: items}
+	if len(items) > 25 {
+		page.Items = items[:25]
+		page.Next = items[24].ID
+	}
+	return page, err
+}
+
 type record struct {
 	ID, Title, Description string
 	CreatedAt              time.Time
 	Status                 string
 	StartsAt, EndsAt       *time.Time
+	Hidden                 bool
 }
 
 func (r record) dto(manager bool) Item {
-	return Item{ID: r.ID, Title: r.Title, Description: r.Description, CreatedAt: r.CreatedAt, CanManage: manager, Status: r.Status, StartsAt: r.StartsAt, EndsAt: r.EndsAt}
+	return Item{ID: r.ID, Title: r.Title, Description: r.Description, CreatedAt: r.CreatedAt, CanManage: manager, Status: r.Status, StartsAt: r.StartsAt, EndsAt: r.EndsAt, Hidden: r.Hidden}
 }
 
 func itemColumns(typ string) string {
 	if typ == "contest" {
-		return "id,title,description,created_at,status,starts_at,ends_at"
+		return "id,title,description,created_at,status,starts_at,ends_at,hidden"
 	}
-	return "id,title,description,created_at,''::text,NULL::timestamptz,NULL::timestamptz"
+	return "id,title,description,created_at,''::text,NULL::timestamptz,NULL::timestamptz,false"
 }
 func (m Manager) Get(ctx context.Context, user, typ, id string) (Item, error) {
 	if err := m.Require(ctx, user, "can_view", typ, id); err != nil {
@@ -162,6 +221,12 @@ func (m Manager) Get(ctx context.Context, user, typ, id string) (Item, error) {
 	}
 	r, err := pgx.CollectOneRow(rows, pgx.RowToStructByPos[record])
 	item := r.dto(manager)
+	if err == nil && typ == "problem" {
+		item.CanEdit = manager
+		if !manager {
+			item.CanEdit, err = m.Allowed(ctx, user, "can_edit", typ, id)
+		}
+	}
 	if err == nil && typ == "course" {
 		err = m.Pool.QueryRow(ctx, `SELECT open_registration,EXISTS(SELECT FROM course_memberships WHERE course_id=$1 AND user_id=$2 AND role='student') FROM courses WHERE id=$1`, id, user).Scan(&item.OpenRegistration, &item.Registered)
 	}

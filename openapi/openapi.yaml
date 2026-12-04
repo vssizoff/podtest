@@ -52,6 +52,13 @@ paths:
           content:
             application/octet-stream:
               schema: { type: string, format: binary }
+    delete:
+      operationId: detachContestMaterial
+      security: [{ SessionCookie: [], CSRF: [] }]
+      responses:
+        '204': { description: Detached from this contest; material and revisions preserved }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
     patch:
       operationId: changeMaterialAttachmentSettings
       security: [{ SessionCookie: [], CSRF: [] }]
@@ -141,7 +148,12 @@ paths:
     parameters: [{ $ref: '#/components/parameters/ID' }]
     get:
       operationId: getMaterial
-      responses: { '200': { description: Authorized material metadata } }
+      responses: { '200': { description: Authorized material metadata with can_edit flag } }
+    patch:
+      operationId: updateMaterial
+      security: [{ SessionCookie: [], CSRF: [] }]
+      requestBody: { $ref: '#/components/requestBodies/TitleInput' }
+      responses: { '200': { description: Updated shared material title and description } }
   /problems/{id}:
     parameters: [{ $ref: '#/components/parameters/ID' }]
     get:
@@ -156,16 +168,6 @@ paths:
       operationId: archiveProblem
       security: [{ SessionCookie: [], CSRF: [] }]
       responses: { '204': { description: Archived } }
-  /problems/{id}/revisions/{revisionId}/languages/{code}:
-    parameters: [{ $ref: '#/components/parameters/ID' }, { $ref: '#/components/parameters/RevisionID' }, { name: code, in: path, required: true, schema: { type: string } }]
-    put:
-      operationId: enableRevisionLanguage
-      security: [{ SessionCookie: [], CSRF: [] }]
-      responses: { '204': { description: Enabled on draft revision } }
-    delete:
-      operationId: removeRevisionLanguage
-      security: [{ SessionCookie: [], CSRF: [] }]
-      responses: { '204': { description: Removed from draft revision } }
   /health/ready:
     get:
       security: []
@@ -177,12 +179,82 @@ paths:
     get:
       operationId: getMe
       responses:
-        '200': { description: Current account }
+        '200': { description: Current account, including its is_admin flag }
         '401': { $ref: '#/components/responses/Error' }
+  /admin/invokers:
+    get:
+      operationId: adminListInvokers
+      description: Administrators only. Lists all Invokers with a recorded heartbeat. Status is online, unavailable (zero capacity), or offline (heartbeat expired).
+      parameters: [{ $ref: '#/components/parameters/After' }]
+      responses:
+        '200': { description: Paginated Invoker inventory }
+        '403': { $ref: '#/components/responses/Error' }
+  /admin/courses:
+    get:
+      operationId: adminListCourses
+      description: Administrators only. Includes all courses, including archived ones.
+      parameters: [{ $ref: '#/components/parameters/After' }]
+      responses:
+        '200': { description: Paginated courses }
+        '403': { $ref: '#/components/responses/Error' }
+  /admin/contests:
+    get:
+      operationId: adminListContests
+      description: Administrators only. Includes all contests, including hidden and archived ones.
+      parameters: [{ $ref: '#/components/parameters/After' }]
+      responses:
+        '200': { description: Paginated contests }
+        '403': { $ref: '#/components/responses/Error' }
+  /admin/problems:
+    get:
+      operationId: adminListProblems
+      description: Administrators only. Includes all problems, including archived ones.
+      parameters: [{ $ref: '#/components/parameters/After' }]
+      responses:
+        '200': { description: Paginated problems }
+        '403': { $ref: '#/components/responses/Error' }
+  /admin/submissions:
+    get:
+      operationId: adminListSubmissions
+      description: Administrators only. Includes all submissions, newest first, with the status and verdict of the latest attempt.
+      parameters: [{ $ref: '#/components/parameters/After' }]
+      responses:
+        '200': { description: Paginated submission metadata }
+        '403': { $ref: '#/components/responses/Error' }
+  /admin/queue:
+    get:
+      operationId: adminQueueSnapshot
+      description: Administrators only. Global judging queue totals and the timestamp of the oldest unassigned entry, if any.
+      responses:
+        '200': { description: Queue snapshot }
+        '403': { $ref: '#/components/responses/Error' }
+  /admin/users:
+    get:
+      operationId: adminListUsers
+      description: Administrators only. Lists accounts and their administrator status.
+      parameters: [{ $ref: '#/components/parameters/After' }]
+      responses:
+        '200': { description: Paginated accounts }
+        '403': { $ref: '#/components/responses/Error' }
+  /admin/admins/{id}:
+    parameters: [{ $ref: '#/components/parameters/ID' }]
+    put:
+      operationId: grantAdministrator
+      description: Administrators only. Grants administrator access to an existing active account by user ID. Repeated grants are idempotent.
+      security: [{ SessionCookie: [], CSRF: [] }]
+      responses:
+        '204': { description: Administrator access granted }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
   /courses:
     get:
       operationId: listCourses
-      parameters: [{ $ref: '#/components/parameters/After' }]
+      parameters:
+        - $ref: '#/components/parameters/After'
+        - name: scope
+          in: query
+          description: Enrolled courses (mine), open courses available for registration (open), archived courses with previously open registration or a relationship to the caller (archived), or manageable courses (workspace). Omit for visible courses.
+          schema: { type: string, enum: [mine, open, archived, workspace] }
       responses:
         '200': { description: Visible courses }
     post:
@@ -206,12 +278,12 @@ paths:
     delete:
       operationId: archiveCourse
       security: [{ SessionCookie: [], CSRF: [] }]
-      responses: { '204': { description: Archived } }
+      responses: { '204': { description: Archived and closed to new registrations } }
   /courses/{id}/contests:
     parameters: [{ $ref: '#/components/parameters/ID' }]
     get:
       operationId: listCourseContests
-      responses: { '200': { description: Ordered, visible contests } }
+      responses: { '200': { description: Ordered contests; hidden entries are returned only to contest managers } }
     post:
       operationId: addCourseContest
       security: [{ SessionCookie: [], CSRF: [] }]
@@ -219,10 +291,20 @@ paths:
         required: true
         content:
           application/json:
-            schema: { type: object, required: [contest_id, position], properties: { contest_id: { type: string, format: uuid }, position: { type: integer, minimum: 0 } } }
+            schema: { type: object, required: [contest_id, position], properties: { contest_id: { type: string, format: uuid }, position: { type: integer, minimum: 0 }, hidden: { type: boolean, description: Optional contest-wide visibility override } } }
       responses: { '204': { description: Linked } }
   /courses/{id}/contests/{contestId}:
     parameters: [{ $ref: '#/components/parameters/ID' }, { name: contestId, in: path, required: true, schema: { type: string, format: uuid } }]
+    patch:
+      operationId: setCourseContestVisibility
+      description: Requires management access to both resources. Hiding applies to the contest in all courses and to direct access.
+      security: [{ SessionCookie: [], CSRF: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [hidden], properties: { hidden: { type: boolean } } }
+      responses: { '204': { description: Contest visibility updated } }
     delete:
       operationId: removeCourseContest
       security: [{ SessionCookie: [], CSRF: [] }]
@@ -236,7 +318,9 @@ paths:
   /contests:
     get:
       operationId: listContests
-      parameters: [{ $ref: '#/components/parameters/After' }]
+      parameters:
+        - $ref: '#/components/parameters/After'
+        - $ref: '#/components/parameters/WorkspaceScope'
       responses: { '200': { description: Visible contests } }
     post:
       operationId: createContest
@@ -292,6 +376,7 @@ paths:
                 starts_at: { type: [string, 'null'], format: date-time }
                 ends_at: { type: [string, 'null'], format: date-time }
                 self_registration: { type: boolean }
+                hidden: { type: boolean, description: Restrict access to contest managers in all courses and via direct links }
                 scoreboard_visibility: { enum: [private, contest] }
                 max_queued_submissions: { type: [integer, 'null'], minimum: 1 }
       responses: { '200': { $ref: '#/components/responses/ContestSettings' } }
@@ -403,6 +488,9 @@ paths:
   /problems:
     get:
       operationId: listProblems
+      parameters:
+        - $ref: '#/components/parameters/After'
+        - $ref: '#/components/parameters/WorkspaceScope'
       responses: { '200': { description: Authorized problems } }
     post:
       operationId: createProblem
@@ -447,11 +535,38 @@ paths:
           application/json:
             schema: { type: object, required: [source], properties: { source: { type: string, maxLength: 65536 } } }
       responses: { '200': { description: Rendered draft statement } }
+  /problems/{id}/revisions/{revisionId}/languages:
+    parameters: [{ $ref: '#/components/parameters/ID' }, { $ref: '#/components/parameters/RevisionID' }]
+    get:
+      operationId: listRevisionLanguages
+      responses: { '200': { description: Enabled languages and optional immutable Lua runtime configurations; editors only } }
+  /problems/{id}/revisions/{revisionId}/languages/{code}:
+    parameters: [{ $ref: '#/components/parameters/ID' }, { $ref: '#/components/parameters/RevisionID' }, { name: code, in: path, required: true, schema: { type: string } }]
+    put:
+      operationId: setRevisionLanguage
+      security: [{ SessionCookie: [], CSRF: [] }]
+      description: With no body, enable a built-in language. With a body, configure a custom Scripted Lua language on a draft. Use a local image ID or a registry reference pinned by digest. An optional Containerfile builds from files in the revision ZIP.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title, image, argv]
+              properties:
+                title: { type: string, maxLength: 100 }
+                image: { type: string, maxLength: 255 }
+                argv: { type: array, minItems: 1, maxItems: 16, items: { type: string, maxLength: 1024 } }
+                containerfile: { type: string, maxLength: 16384, description: 'Supports FROM $BASE and explicit COPY instructions from build/<language-code>/.' }
+      responses: { '204': { description: Language enabled } }
+    delete:
+      operationId: removeRevisionLanguage
+      security: [{ SessionCookie: [], CSRF: [] }]
+      responses: { '204': { description: Language removed from draft } }
   /problems/{id}/revisions/{revisionId}/package:
     parameters: [{ $ref: '#/components/parameters/ID' }, { name: revisionId, in: path, required: true, schema: { type: string, format: uuid } }]
     put:
       operationId: uploadScriptedPackage
-      description: Upload a ZIP up to 16 MiB with Standard files or a non-empty root runner.lua for Lua. Grader-enabled drafts may include a root grader.py.
+      description: Upload a ZIP up to 16 MiB with Standard files or a non-empty root runner.lua for Lua. Lua packages can declare custom languages in a root scripted_lua.json v1 descriptor, with optional Containerfiles under build/<language-code>/. Those languages are enabled on publication. Grader-enabled drafts may include a root grader.py.
       security: [{ SessionCookie: [], CSRF: [] }]
       requestBody:
         content:
@@ -504,6 +619,8 @@ paths:
     parameters: [{ $ref: '#/components/parameters/ID' }]
     get:
       operationId: listMaterialRevisions
+      parameters:
+        - { name: include_revision, in: query, description: Include this revision of the material even if older than the most recent 50, schema: { type: string, format: uuid } }
       responses: { '200': { description: Material history; source only for editors } }
     post:
       operationId: createMaterialRevision
@@ -511,7 +628,7 @@ paths:
       requestBody:
         content:
           application/json:
-            schema: { type: object, required: [format, source], properties: { format: { enum: [markdown, latex] }, source: { type: string, maxLength: 65536 } } }
+            schema: { type: object, required: [format, source], properties: { format: { enum: [markdown, latex] }, source: { type: string, maxLength: 65536 }, keep_attachment_from: { type: string, format: uuid, description: Reuse the file from a revision of the same material } } }
           multipart/form-data:
             schema: { type: object, required: [format, source, file], properties: { format: { enum: [markdown, latex] }, source: { type: string, maxLength: 65536 }, file: { type: string, format: binary, description: Up to 8 MiB } } }
       responses: { '201': { description: Independent immutable material revision } }
@@ -682,6 +799,11 @@ components:
     ProblemID: { name: problemId, in: path, required: true, schema: { type: string, format: uuid } }
     RevisionID: { name: revisionId, in: path, required: true, schema: { type: string, format: uuid } }
     After: { name: after, in: query, schema: { type: string, format: uuid } }
+    WorkspaceScope:
+      name: scope
+      in: query
+      description: Return only editable problems or manageable contests. Follow next even when items is empty.
+      schema: { type: string, enum: [workspace] }
   requestBodies:
     TitleInput:
       required: true
@@ -776,5 +898,6 @@ components:
         starts_at: { type: [string, 'null'], format: date-time }
         ends_at: { type: [string, 'null'], format: date-time }
         self_registration: { type: boolean }
+        hidden: { type: boolean }
         scoreboard_visibility: { enum: [private, contest] }
         max_queued_submissions: { type: [integer, 'null'], minimum: 1 }

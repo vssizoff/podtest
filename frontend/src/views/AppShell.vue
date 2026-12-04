@@ -12,7 +12,7 @@ async function logout() { await session.logout(); await router.push('/') }
   <div class="app-frame">
     <header class="topbar">
       <RouterLink to="/" class="wordmark"><span class="mark">P</span><span>PODTEST</span></RouterLink>
-      <nav><RouterLink to="/">Home</RouterLink><RouterLink to="/find-course">Find course</RouterLink><RouterLink to="/authoring">Workspace</RouterLink></nav>
+      <nav><RouterLink to="/">Home</RouterLink><RouterLink to="/find-course">Find course</RouterLink><RouterLink to="/authoring" :class="{ 'router-link-active': $route.path.startsWith('/authoring/') }">Workspace</RouterLink><RouterLink v-if="session.user?.is_admin" to="/admin" :class="{ 'router-link-active': $route.path.startsWith('/admin/') }">Admin</RouterLink></nav>
       <div v-if="session.user" class="account"><span class="avatar">{{ initials }}</span><span class="account-name">{{ session.user.display_name }}</span><TermButton @click="logout">Sign out</TermButton></div>
       <a v-else class="login-link" href="/auth/login">Sign in <span>↗</span></a>
     </header>

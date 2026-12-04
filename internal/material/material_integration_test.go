@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"podtest/internal/db"
+	"podtest/internal/statement"
 )
 
 func TestChangeRevisionPreservesAttachment(t *testing.T) {
@@ -72,5 +73,40 @@ func TestChangeRevisionPreservesAttachment(t *testing.T) {
 	must(err)
 	if len(items) != 1 || items[0].RevisionID != first || items[0].Position != position || items[0].Visibility != "managers" {
 		t.Fatalf("concurrent settings and revision changes must both persist: %+v", items)
+	}
+	updated, err := m.Update(ctx, user, id, Input{Title: " Edited theory ", Description: "Updated description"})
+	must(err)
+	if updated.Title != "Edited theory" || updated.Description != "Updated description" {
+		t.Fatalf("material metadata was not updated: %+v", updated)
+	}
+	must(m.Attach(ctx, unattached, Attachment{MaterialID: id, RevisionID: second, Visibility: "contest"}))
+	must(m.Detach(ctx, user, contest, id))
+	items, err = m.List(ctx, contest)
+	must(err)
+	if len(items) != 0 {
+		t.Fatalf("detached material still listed: %+v", items)
+	}
+	items, err = m.List(ctx, unattached)
+	must(err)
+	if len(items) != 1 || items[0].RevisionID != second {
+		t.Fatalf("detach changed the attachment in another contest: %+v", items)
+	}
+	must(m.Attach(ctx, contest, Attachment{MaterialID: id, RevisionID: first, Visibility: "contest"}))
+
+	var file, withFile string
+	must(pool.QueryRow(ctx, `INSERT INTO artifacts(storage_key,digest,size,media_type,kind)
+		VALUES(gen_random_uuid()::text,repeat('0',64),1,'application/octet-stream','material_attachment') RETURNING id`).Scan(&file))
+	must(pool.QueryRow(ctx, `INSERT INTO material_revisions(material_id,revision_number,format,source,digest,rendered_html,renderer_version,attachment_id,attachment_name)
+		VALUES($1,3,'markdown','original',repeat('0',64),'original','1',$2,'notes.txt') RETURNING id`, id, file).Scan(&withFile))
+	m.Renderer = statement.NewRenderer()
+	edited, err := m.CreateRevision(ctx, user, id, RevisionInput{Format: "markdown", Source: "# Edited", KeepAttachmentFrom: withFile}, "", nil)
+	must(err)
+	var keptFile string
+	must(pool.QueryRow(ctx, `SELECT attachment_id FROM material_revisions WHERE id=$1`, edited.ID).Scan(&keptFile))
+	if keptFile != file || edited.AttachmentName == nil || *edited.AttachmentName != "notes.txt" {
+		t.Fatalf("editing did not preserve the attachment: %+v", edited)
+	}
+	if _, err := m.CreateRevision(ctx, user, other, RevisionInput{Format: "markdown", Source: "# Edited", KeepAttachmentFrom: withFile}, "", nil); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("reusing an attachment from another material returned %v", err)
 	}
 }

@@ -30,8 +30,9 @@ type Input struct {
 	Description string `json:"description"`
 }
 type RevisionInput struct {
-	Format string `json:"format"`
-	Source string `json:"source"`
+	Format             string `json:"format"`
+	Source             string `json:"source"`
+	KeepAttachmentFrom string `json:"keep_attachment_from,omitempty"`
 }
 type Material struct {
 	ID          string `json:"id"`
@@ -83,8 +84,25 @@ func (m Manager) Create(ctx context.Context, user string, in Input) (Material, e
 	}
 	return item, err
 }
+
+func (m Manager) Update(ctx context.Context, user, id string, in Input) (Material, error) {
+	in.Title = strings.TrimSpace(in.Title)
+	if in.Title == "" || len([]rune(in.Title)) > 200 || len(in.Description) > 16000 {
+		return Material{}, ErrInvalid
+	}
+	var item Material
+	err := db.Tx(ctx, m.Pool, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `UPDATE theory_materials SET title=$2,description=$3 WHERE id=$1 AND archived_at IS NULL
+			RETURNING id,title,description`, id, in.Title, in.Description).Scan(&item.ID, &item.Title, &item.Description); err != nil {
+			return err
+		}
+		return db.Audit(ctx, tx, user, "material.update", id)
+	})
+	return item, err
+}
+
 func (m Manager) CreateRevision(ctx context.Context, user, id string, in RevisionInput, name string, data []byte) (Revision, error) {
-	if (in.Format != "markdown" && in.Format != "latex") || strings.TrimSpace(in.Source) == "" {
+	if (in.Format != "markdown" && in.Format != "latex") || strings.TrimSpace(in.Source) == "" || (name != "" && in.KeepAttachmentFrom != "") {
 		return Revision{}, ErrInvalid
 	}
 	rendered, err := m.Renderer.Render(ctx, in.Format, in.Source)
@@ -112,10 +130,27 @@ func (m Manager) CreateRevision(ctx context.Context, user, id string, in Revisio
 				return err
 			}
 			attachment, out.AttachmentName = &ref.ID, &name
+		} else if in.KeepAttachmentFrom != "" {
+			if err := tx.QueryRow(ctx, `SELECT attachment_id,attachment_name FROM material_revisions WHERE material_id=$1 AND id=$2`, id, in.KeepAttachmentFrom).Scan(&attachment, &out.AttachmentName); err != nil {
+				return err
+			}
 		}
 		return tx.QueryRow(ctx, `INSERT INTO material_revisions(material_id,revision_number,format,source,digest,rendered_html,renderer_version,attachment_id,attachment_name) SELECT $1,coalesce(max(revision_number),0)+1,$2,$3,$4,$5,$6,$7,$8 FROM material_revisions WHERE material_id=$1 RETURNING id,revision_number`, id, in.Format, in.Source, out.Digest, out.RenderedHTML, out.RendererVersion, attachment, out.AttachmentName).Scan(&out.ID, &out.Revision)
 	})
 	return out, err
+}
+
+func (m Manager) Detach(ctx context.Context, user, contest, material string) error {
+	return db.Tx(ctx, m.Pool, func(tx pgx.Tx) error {
+		result, err := tx.Exec(ctx, `DELETE FROM contest_materials WHERE contest_id=$1 AND material_id=$2`, contest, material)
+		if err != nil {
+			return err
+		}
+		if result.RowsAffected() != 1 {
+			return pgx.ErrNoRows
+		}
+		return db.Audit(ctx, tx, user, "contest.material.detach", material)
+	})
 }
 func (m Manager) Revision(ctx context.Context, rev string, includeSource bool) (Revision, error) {
 	var out Revision
@@ -170,9 +205,10 @@ func (m Manager) ChangeRevision(ctx context.Context, contest, material, revision
 	return err
 }
 
-func (m Manager) History(ctx context.Context, id string, includeSource bool) ([]Revision, error) {
+func (m Manager) History(ctx context.Context, id string, includeSource bool, includeRevision string) ([]Revision, error) {
 	rows, err := m.Pool.Query(ctx, `SELECT id,revision_number,format,CASE WHEN $2 THEN source ELSE '' END,rendered_html,digest,renderer_version,attachment_name
-		FROM material_revisions WHERE material_id=$1 ORDER BY revision_number DESC LIMIT 50`, id, includeSource)
+		FROM material_revisions WHERE material_id=$1
+		ORDER BY (id IS NOT DISTINCT FROM NULLIF($3,'')::uuid) DESC,revision_number DESC LIMIT 50`, id, includeSource, includeRevision)
 	if err != nil {
 		return nil, err
 	}

@@ -11,7 +11,7 @@ import MaterialEditor from '../components/MaterialEditor.vue'
 import GraderManager from '../components/GraderManager.vue'
 
 type Revision = { id: string; revision_number: number; status: string; execution_format: string }
-type Settings = { status: Contest['status']; starts_at: string | null; ends_at: string | null; self_registration: boolean; scoreboard_visibility: string; max_queued_submissions: number | null }
+type Settings = { status: Contest['status']; hidden: boolean; starts_at: string | null; ends_at: string | null; self_registration: boolean; scoreboard_visibility: string; max_queued_submissions: number | null }
 const route = useRoute()
 const router = useRouter()
 const id = String(route.params.id)
@@ -20,6 +20,8 @@ const contest = ref<Contest>()
 const settings = ref<Settings>()
 const problems = ref<ContestProblem[]>([])
 const materials = ref<Material[]>([])
+const editingMaterial = ref('')
+const materialNavVersion = ref(0)
 const candidates = ref<Problem[]>([])
 const revisions = ref<Revision[]>([])
 const board = ref<Scoreboard>()
@@ -64,6 +66,13 @@ const saveProblem = () => run(async () => {
     settings: { submission_limit: item.submission_limit || null, verdict_visibility: item.verdict_visibility, max_score: item.max_score },
   }) })
   editing.value = undefined
+  await loadProblems()
+})
+
+const detachProblem = (problem: ContestProblem) => run(async () => {
+  if (!window.confirm(`Detach “${problem.title}” from this contest? Submission history will be kept.`)) return
+  await api(`${path}/problems/${problem.id}`, { method: 'DELETE' })
+  if (editing.value?.id === problem.id) editing.value = undefined
   await loadProblems()
 })
 
@@ -127,6 +136,7 @@ const saveSettings = () => run(async () => {
   }) })
   if (contest.value) {
     contest.value.status = settings.value.status
+    contest.value.hidden = settings.value.hidden
     contest.value.starts_at = settings.value.starts_at ?? undefined
     contest.value.ends_at = settings.value.ends_at ?? undefined
   }
@@ -146,7 +156,15 @@ const join = () => run(async () => {
 
 async function loadMaterials() {
   materials.value = (await api<Page<Material>>(`${path}/materials`)).items
+  materialNavVersion.value++
 }
+
+const detachMaterial = (material: Material) => run(async () => {
+  if (!window.confirm(`Detach “${material.title}” from this contest?`)) return
+  await api(`${path}/materials/${material.material_id}/attachment`, { method: 'DELETE' })
+  if (editingMaterial.value === material.material_id) editingMaterial.value = ''
+  await loadMaterials()
+})
 
 async function loadSubmissions() {
   const query = new URLSearchParams({ scope: tab, after: next.value })
@@ -160,7 +178,7 @@ async function loadSubmissions() {
   <div class="contest-layout">
   <div>
   <section v-if="contest" class="page-head">
-    <p class="eyebrow">CONTEST / {{ contest.status.toUpperCase() }}</p>
+    <p class="eyebrow">CONTEST / {{ contest.status.toUpperCase() }}<template v-if="contest.hidden"> / HIDDEN</template></p>
     <h1>{{ contest.title }}</h1><p>{{ contest.description }}</p>
     <p v-if="contest.starts_at">Starts {{ new Date(contest.starts_at).toLocaleString() }}</p>
     <TermButton v-if="!route.query.course && contest.status === 'open' && settings?.self_registration" :disabled="busy || joined" @click="join">{{ joined ? 'Registered' : 'Join contest' }}</TermButton>
@@ -174,6 +192,7 @@ async function loadSubmissions() {
             <span class="row-index">{{ String(i+1).padStart(2,'0') }}</span><strong>{{ p.title }}</strong><span>{{ p.max_score }} pts</span><span class="row-arrow">↗</span>
           </RouterLink>
           <TermButton v-if="contest.can_manage" :disabled="busy" @click="editProblem(p)">Configure {{ p.title }}</TermButton>
+          <TermButton v-if="contest.can_manage" :disabled="busy" @click="detachProblem(p)">Detach problem</TermButton>
         </div>
         <p v-if="!problems.length" class="muted">No attached problems.</p>
       </div>
@@ -202,12 +221,17 @@ async function loadSubmissions() {
       </template>
     </template>
     <div v-else-if="tab === 'materials'" class="material-list">
-      <article v-for="m in materials" :key="m.material_revision_id" class="material-entry">
+      <article v-for="m in materials" :key="m.material_id" class="material-entry">
         <h3>{{ m.title }}</h3><div class="rendered-document" v-html="m.rendered_html" />
         <a v-if="m.attachment_name" :href="`/api/v1${path}/materials/${m.material_id}/attachment`">Download {{ m.attachment_name }}</a>
+        <template v-if="contest.can_manage">
+          <TermButton :disabled="busy" @click="editingMaterial = editingMaterial === m.material_id ? '' : m.material_id">{{ editingMaterial === m.material_id ? 'Close editor' : 'Edit theory' }}</TermButton>
+          <TermButton :disabled="busy" variant="danger" @click="detachMaterial(m)">Detach theory</TermButton>
+          <MaterialEditor v-if="editingMaterial === m.material_id" :contest="id" :attachments="materials" :edit-target="m" @saved="run(loadMaterials)" />
+        </template>
       </article>
       <p v-if="!materials.length" class="muted">No materials attached.</p>
-      <MaterialEditor v-if="contest.can_manage" :key="id" :contest="id" :attachments="materials" @saved="run(loadMaterials)" />
+      <MaterialEditor v-if="contest.can_manage && !editingMaterial" :contest="id" :attachments="materials" @saved="run(loadMaterials)" />
     </div>
     <div v-else-if="tab === 'scoreboard' && board" class="table-scroll">
       <table><thead><tr><th>Participant</th><th v-for="p in board.problems" :key="p.id">{{ p.title }}</th><th>Total</th></tr></thead>
@@ -216,6 +240,7 @@ async function loadSubmissions() {
     <form v-else-if="tab === 'settings' && settings && contest.can_manage" class="editor-form compact-form" @submit.prevent="saveSettings">
       <label class="term-field"><span>Status</span><select v-model="settings.status" :disabled="busy"><option value="draft">Draft</option><option value="open">Open</option><option value="closed">Closed</option></select></label>
       <label><input v-model="settings.self_registration" type="checkbox" :disabled="busy"> Allow self-registration</label>
+      <label><input v-model="settings.hidden" type="checkbox" :disabled="busy"> Hidden (in development, visible only to managers)</label>
       <label class="term-field"><span>Starts</span><input type="datetime-local" :value="localDate(settings.starts_at)" :disabled="busy" @change="settings.starts_at = ($event.target as HTMLInputElement).value || null"></label>
       <label class="term-field"><span>Ends</span><input type="datetime-local" :value="localDate(settings.ends_at)" :disabled="busy" @change="settings.ends_at = ($event.target as HTMLInputElement).value || null"></label>
       <label class="term-field"><span>Scoreboard visibility</span><select v-model="settings.scoreboard_visibility" :disabled="busy"><option value="private">Managers</option><option value="contest">Contest</option></select></label>
@@ -234,6 +259,6 @@ async function loadSubmissions() {
     </template>
   </section>
   </div>
-  <ContestNav v-if="contest" />
+  <ContestNav v-if="contest" :key="`${materialNavVersion}:${problems.map(problem => problem.id).join(',')}`" />
   </div>
 </template>

@@ -33,10 +33,11 @@ const MaxPackageBytes = 16 << 20
 var localePattern = regexp.MustCompile(`^[a-z]{2,3}(-[A-Za-z0-9]{2,8}){0,3}$`)
 
 type Manager struct {
-	Pool      *pgxpool.Pool
-	Artifacts *artifact.Store
-	Renderer  *statement.Renderer
-	EnableLua bool
+	Pool            *pgxpool.Pool
+	Artifacts       *artifact.Store
+	Renderer        *statement.Renderer
+	EnableLua       bool
+	EnableLuaImages bool
 }
 type Revision struct {
 	ID        string  `json:"id"`
@@ -98,7 +99,10 @@ func (m Manager) Create(ctx context.Context, id string, in RevisionInput) (out R
 			if _, err := tx.Exec(ctx, `INSERT INTO problem_statements(revision_id,locale,source,rendered_html,renderer_version,digest,format) SELECT $1,locale,source,rendered_html,renderer_version,digest,format FROM problem_statements WHERE revision_id=$2`, out.ID, in.CloneFrom); err != nil {
 				return err
 			}
-			if _, err := tx.Exec(ctx, `INSERT INTO problem_revision_languages SELECT $1,language_id,build_command,run_command,containerfile_artifact_id FROM problem_revision_languages WHERE revision_id=$2`, out.ID, in.CloneFrom); err != nil {
+			if _, err := tx.Exec(ctx, `INSERT INTO problem_revision_languages(revision_id,language_id,build_command,run_command,containerfile_artifact_id,lua_runtime,lua_title)
+				SELECT $1,x.language_id,x.build_command,x.run_command,x.containerfile_artifact_id,x.lua_runtime,x.lua_title
+				FROM problem_revision_languages x JOIN languages l ON l.id=x.language_id JOIN problem_revisions r ON r.id=x.revision_id
+				WHERE x.revision_id=$2 AND NOT (coalesce(r.manifest->'package_language_codes','[]'::jsonb) ? l.code)`, out.ID, in.CloneFrom); err != nil {
 				return err
 			}
 		}
@@ -193,7 +197,7 @@ func (m Manager) RemoveLanguage(ctx context.Context, problem, rev, code string) 
 		if err := draft(ctx, tx, problem, rev); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `DELETE FROM problem_revision_languages WHERE revision_id=$1 AND language_id=(SELECT id FROM languages WHERE code=$2)`, rev, code)
+		_, err := tx.Exec(ctx, `DELETE FROM problem_revision_languages x USING languages l WHERE x.revision_id=$1 AND x.language_id=l.id AND l.code=$2`, rev, code)
 		return err
 	})
 }
@@ -220,6 +224,9 @@ func (m Manager) SetPackage(ctx context.Context, user, problem, rev string, data
 		if len(files["runner.lua"]) == 0 {
 			return ErrMissingRunner
 		}
+		if _, err := readLuaPackageLanguages(files); err != nil {
+			return err
+		}
 	default:
 		return ErrUnsupported
 	}
@@ -240,15 +247,19 @@ func (m Manager) SetPackage(ctx context.Context, user, problem, rev string, data
 }
 
 type revisionManifest struct {
-	Format         string            `json:"execution_format"`
-	FormatVersion  int               `json:"format_version"`
-	RunnerVersion  int               `json:"runner_api_version"`
-	Source         string            `json:"source_sha256"`
-	Statements     map[string]string `json:"statements"`
-	Languages      []string          `json:"languages"`
-	GraderMode     *string           `json:"grader_mode"`
-	PackageFormat  string            `json:"package_format"`
-	ExecutionReady bool              `json:"execution_ready"`
+	Format         string                `json:"execution_format"`
+	FormatVersion  int                   `json:"format_version"`
+	RunnerVersion  int                   `json:"runner_api_version"`
+	Source         string                `json:"source_sha256"`
+	Statements     map[string]string     `json:"statements"`
+	Languages      []string              `json:"languages"`
+	LuaRuntimes    map[string]LuaRuntime `json:"lua_runtimes,omitempty"`
+	GraderMode     *string               `json:"grader_mode"`
+	PackageFormat  string                `json:"package_format"`
+	ExecutionReady bool                  `json:"execution_ready"`
+	// Keep track of rows to regenerate from the ZIP when cloning a revision.
+	PackageLanguageCodes []string `json:"package_language_codes,omitempty"`
+	packageLanguages     map[string]LuaLanguageInput
 }
 
 func (m Manager) Validate(ctx context.Context, problem, rev string) error {
@@ -257,7 +268,7 @@ func (m Manager) Validate(ctx context.Context, problem, rev string) error {
 		if err != nil {
 			return err
 		}
-		_, _, err = m.packageFiles(ctx, source, &meta)
+		_, _, err = m.packageFiles(ctx, tx, source, &meta)
 		return err
 	})
 }
@@ -298,15 +309,27 @@ func manifest(ctx context.Context, tx pgx.Tx, problem, rev string) (revisionMani
 	if rows.Err() != nil {
 		return out, "", rows.Err()
 	}
-	rows, err = tx.Query(ctx, `SELECT l.code FROM problem_revision_languages x JOIN languages l ON l.id=x.language_id WHERE x.revision_id=$1 ORDER BY l.code`, rev)
+	rows, err = tx.Query(ctx, `SELECT l.code,x.lua_runtime FROM problem_revision_languages x JOIN languages l ON l.id=x.language_id WHERE x.revision_id=$1 ORDER BY l.code`, rev)
 	if err != nil {
 		return out, "", err
 	}
-	out.Languages, err = pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
+	out.LuaRuntimes = make(map[string]LuaRuntime)
+	for rows.Next() {
+		var code string
+		var runtime *LuaRuntime
+		if err := rows.Scan(&code, &runtime); err != nil {
+			rows.Close()
+			return out, "", err
+		}
+		out.Languages = append(out.Languages, code)
+		if runtime != nil {
+			out.LuaRuntimes[code] = *runtime
+		}
+	}
+	if err := rows.Err(); err != nil {
 		return out, "", err
 	}
-	if len(out.Statements) == 0 || len(out.Languages) == 0 {
+	if len(out.Statements) == 0 {
 		return out, "", ErrIncomplete
 	}
 	return out, *sourceID, nil
@@ -317,7 +340,7 @@ func (m Manager) Publish(ctx context.Context, user, problem, rev string) error {
 		if err != nil {
 			return err
 		}
-		files, script, err := m.packageFiles(ctx, source, &manifest)
+		files, script, err := m.packageFiles(ctx, tx, source, &manifest)
 		if err != nil {
 			return err
 		}
@@ -342,6 +365,11 @@ func (m Manager) Publish(ctx context.Context, user, problem, rev string) error {
 			}
 			graderScript = &stored.ID
 		}
+		for _, code := range manifest.PackageLanguageCodes {
+			if err := storeLuaLanguage(ctx, tx, problem, rev, user, code, manifest.packageLanguages[code]); err != nil {
+				return err
+			}
+		}
 		if _, err = tx.Exec(ctx, `UPDATE problem_revisions SET bundle_artifact_id=$2,digest=$3,manifest=$4,grader_script_artifact_id=$5,status='published',published_at=now() WHERE id=$1`, rev, ref.ID, ref.Digest, data, graderScript); err != nil {
 			return err
 		}
@@ -361,7 +389,7 @@ func extractGraderScript(files map[string][]byte, mode *string) ([]byte, error) 
 	return script, nil
 }
 
-func (m Manager) packageFiles(ctx context.Context, source string, meta *revisionManifest) (map[string][]byte, []byte, error) {
+func (m Manager) packageFiles(ctx context.Context, tx pgx.Tx, source string, meta *revisionManifest) (map[string][]byte, []byte, error) {
 	original, err := m.Artifacts.Read(ctx, source, MaxPackageBytes)
 	if err != nil {
 		return nil, nil, err
@@ -381,6 +409,9 @@ func (m Manager) packageFiles(ctx context.Context, source string, meta *revision
 		return nil, nil, err
 	}
 	if meta.Format == "standard" {
+		if len(meta.Languages) == 0 {
+			return nil, nil, ErrIncomplete
+		}
 		language, err := validateStandard(files)
 		if err != nil {
 			return nil, nil, err
@@ -390,15 +421,32 @@ func (m Manager) packageFiles(ctx context.Context, source string, meta *revision
 		}
 		meta.ExecutionReady = true
 	}
-	if meta.Format == "scripted_lua" && m.EnableLua && meta.RunnerVersion == 1 && len(meta.Languages) == 1 && meta.Languages[0] == "posix_sh" {
-		const maxRunnerBytes = 256 << 10
-		if len(files["runner.lua"]) > maxRunnerBytes {
-			return nil, nil, fmt.Errorf("%w: runner.lua exceeds 256 KiB", ErrInvalid)
+	if meta.Format == "scripted_lua" {
+		if len(files["runner.lua"]) == 0 {
+			return nil, nil, ErrMissingRunner
 		}
-		meta.ExecutionReady = true
-	}
-	if meta.Format == "scripted_lua" && len(files["runner.lua"]) == 0 {
-		return nil, nil, ErrMissingRunner
+		languages, err := readLuaPackageLanguages(files)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := meta.addLuaPackageLanguages(languages); err != nil {
+			return nil, nil, err
+		}
+		for _, code := range meta.PackageLanguageCodes {
+			if err := checkLuaLanguageCode(ctx, tx, code); err != nil {
+				return nil, nil, err
+			}
+		}
+		if len(meta.Languages) == 0 {
+			return nil, nil, ErrIncomplete
+		}
+		if err := m.configureLuaExecution(meta, len(files["runner.lua"])); err != nil {
+			return nil, nil, err
+		}
+		if err := meta.prepareLuaBuilds(files); err != nil {
+			return nil, nil, err
+		}
+		delete(files, luaPackageConfig)
 	}
 	return files, script, nil
 }
@@ -553,7 +601,7 @@ func (m Manager) Task(ctx context.Context, contest, cp string) (t Task, err erro
 	for i := range t.Statements {
 		t.Statements[i].Source = ""
 	}
-	rows, err := m.Pool.Query(ctx, `SELECT l.code,l.title FROM problem_revision_languages x JOIN languages l ON l.id=x.language_id WHERE x.revision_id=$1 ORDER BY l.code`, t.RevisionID)
+	rows, err := m.Pool.Query(ctx, `SELECT l.code,coalesce(x.lua_title,l.title) FROM problem_revision_languages x JOIN languages l ON l.id=x.language_id WHERE x.revision_id=$1 ORDER BY l.code`, t.RevisionID)
 	if err != nil {
 		return t, err
 	}

@@ -22,7 +22,7 @@ import (
 )
 
 func (a *api) revisionManager() problems.Manager {
-	return problems.Manager{Pool: a.pool, Artifacts: a.artifacts, Renderer: a.renderer, EnableLua: os.Getenv("JUDGING_ENABLE_LUA") == "true"}
+	return problems.Manager{Pool: a.pool, Artifacts: a.artifacts, Renderer: a.renderer, EnableLua: os.Getenv("JUDGING_ENABLE_LUA") == "true", EnableLuaImages: os.Getenv("JUDGING_ENABLE_LUA_IMAGES") == "true"}
 }
 func (a *api) materialManager() material.Manager {
 	return material.Manager{Pool: a.pool, Renderer: a.renderer, Artifacts: a.artifacts, Auth: a.catalog.Auth}
@@ -163,12 +163,31 @@ func (a *api) setLanguage(w http.ResponseWriter, r *http.Request) {
 	change := a.revisionManager().SetLanguage
 	if r.Method == http.MethodDelete {
 		change = a.revisionManager().RemoveLanguage
+	} else if r.ContentLength != 0 {
+		var in problems.LuaLanguageInput
+		if !decode(w, r, &in) {
+			return
+		}
+		if err := a.revisionManager().SetLuaLanguage(r.Context(), chi.URLParam(r, "id"), chi.URLParam(r, "revisionId"), a.principalID(r), chi.URLParam(r, "code"), in); err != nil {
+			a.failure(w, r, err)
+			return
+		}
+		w.WriteHeader(204)
+		return
 	}
 	if err := change(r.Context(), chi.URLParam(r, "id"), chi.URLParam(r, "revisionId"), chi.URLParam(r, "code")); err != nil {
 		a.failure(w, r, err)
 		return
 	}
 	w.WriteHeader(204)
+}
+func (a *api) revisionLanguages(w http.ResponseWriter, r *http.Request) {
+	items, err := a.revisionManager().RevisionLanguages(r.Context(), chi.URLParam(r, "id"), chi.URLParam(r, "revisionId"))
+	if err != nil {
+		a.failure(w, r, err)
+		return
+	}
+	json(w, 200, map[string]any{"items": items})
 }
 func (a *api) setPackage(w http.ResponseWriter, r *http.Request) {
 	const bodyLimit = problems.MaxPackageBytes + (64 << 10)
@@ -503,6 +522,27 @@ func (a *api) getMaterial(w http.ResponseWriter, r *http.Request) {
 		a.failure(w, r, err)
 		return
 	}
+	canEdit, err := a.catalog.Allowed(r.Context(), a.principalID(r), "can_edit", "material", item.ID)
+	if err != nil {
+		a.failure(w, r, err)
+		return
+	}
+	json(w, 200, struct {
+		material.Material
+		CanEdit bool `json:"can_edit"`
+	}{item, canEdit})
+}
+
+func (a *api) updateMaterial(w http.ResponseWriter, r *http.Request) {
+	var in material.Input
+	if !decode(w, r, &in) {
+		return
+	}
+	item, err := a.materialManager().Update(r.Context(), a.principalID(r), chi.URLParam(r, "id"), in)
+	if err != nil {
+		a.failure(w, r, err)
+		return
+	}
 	json(w, 200, item)
 }
 func (a *api) createMaterialRevision(w http.ResponseWriter, r *http.Request) {
@@ -521,6 +561,7 @@ func (a *api) createMaterialRevision(w http.ResponseWriter, r *http.Request) {
 		}
 		defer r.MultipartForm.RemoveAll()
 		in.Format, in.Source = r.FormValue("format"), r.FormValue("source")
+		in.KeepAttachmentFrom = r.FormValue("keep_attachment_from")
 		f, header, err := r.FormFile("file")
 		if err != nil {
 			problemErr(w, r, 422, "invalid_upload", "file field is required")
@@ -534,6 +575,10 @@ func (a *api) createMaterialRevision(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else if !decode(w, r, &in) {
+		return
+	}
+	if in.KeepAttachmentFrom != "" && !uuidRE.MatchString(in.KeepAttachmentFrom) {
+		a.failure(w, r, material.ErrInvalid)
 		return
 	}
 	item, err := a.materialManager().CreateRevision(r.Context(), a.principalID(r), chi.URLParam(r, "id"), in, name, data)
@@ -575,17 +620,38 @@ func (a *api) materialAttachment(w http.ResponseWriter, r *http.Request) {
 }
 func (a *api) materialHistory(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
+	include := r.URL.Query().Get("include_revision")
+	if include != "" && !uuidRE.MatchString(include) {
+		a.failure(w, r, material.ErrInvalid)
+		return
+	}
 	edit, err := a.catalog.Allowed(r.Context(), a.principalID(r), "can_edit", "material", id)
 	if err != nil {
 		a.failure(w, r, err)
 		return
 	}
-	items, err := a.materialManager().History(r.Context(), id, edit)
+	items, err := a.materialManager().History(r.Context(), id, edit, include)
 	if err != nil {
 		a.failure(w, r, err)
 		return
 	}
 	json(w, 200, map[string]any{"items": items})
+}
+
+func (a *api) detachMaterial(w http.ResponseWriter, r *http.Request) {
+	contest, id := chi.URLParam(r, "id"), chi.URLParam(r, "materialId")
+	if !a.requireObject(w, r, "can_manage", "contest", contest) {
+		return
+	}
+	if !uuidRE.MatchString(id) {
+		problemErr(w, r, 422, "invalid_id", "expected a UUID")
+		return
+	}
+	if err := a.materialManager().Detach(r.Context(), a.principalID(r), contest, id); err != nil {
+		a.failure(w, r, err)
+		return
+	}
+	w.WriteHeader(204)
 }
 func (a *api) renderPreview(w http.ResponseWriter, r *http.Request) {
 	var in material.RevisionInput
@@ -725,6 +791,9 @@ func (a *api) submit(w http.ResponseWriter, r *http.Request) {
 	json(w, 202, item)
 }
 func (a *api) mySubmissions(w http.ResponseWriter, r *http.Request) {
+	if !a.requireObject(w, r, "can_view", "contest", chi.URLParam(r, "id")) {
+		return
+	}
 	items, err := a.submissionManager().List(r.Context(), a.principalID(r), chi.URLParam(r, "id"), chi.URLParam(r, "problemId"))
 	if err != nil {
 		a.failure(w, r, err)
@@ -754,24 +823,54 @@ func (a *api) taskSubmissions(w http.ResponseWriter, r *http.Request) {
 	json(w, 200, map[string]any{"items": items, "next": next})
 }
 func (a *api) mySubmissionsList(w http.ResponseWriter, r *http.Request) {
-	items, err := a.submissionManager().List(r.Context(), a.principalID(r), "", "")
+	ctx, user := r.Context(), a.principalID(r)
+	items, err := a.submissionManager().List(ctx, user, "", "")
 	if err != nil {
 		a.failure(w, r, err)
 		return
 	}
-	json(w, 200, map[string]any{"items": items})
+	visible := items[:0]
+	checked := make(map[string]bool)
+	for _, item := range items {
+		allowed, found := checked[item.ContestID]
+		if !found {
+			allowed, err = a.canSeeSubmissionHistory(ctx, user, item.ContestID)
+			if err != nil {
+				a.failure(w, r, err)
+				return
+			}
+			checked[item.ContestID] = allowed
+		}
+		if allowed {
+			visible = append(visible, item)
+		}
+	}
+	json(w, 200, map[string]any{"items": visible})
 }
 
 type visibility struct{ Policy string }
+
+// Owners retain their submission history after unlinking or archiving, unless
+// the contest is explicitly hidden. Managers can always review that history.
+func (a *api) canSeeSubmissionHistory(ctx context.Context, user, contest string) (bool, error) {
+	var hidden bool
+	if err := a.pool.QueryRow(ctx, `SELECT hidden FROM contests WHERE id=$1`, contest).Scan(&hidden); err != nil {
+		return false, err
+	}
+	if !hidden {
+		return true, nil
+	}
+	return a.catalog.Allowed(ctx, user, "can_manage", "contest", contest)
+}
 
 func (a *api) submissionAccess(ctx context.Context, user, id string) (judging.Submission, string, bool, error) {
 	sub, err := a.submissionManager().Get(ctx, id)
 	if err != nil {
 		return sub, "", false, err
 	}
-	var owner, manager bool
+	var owner, manager, hidden bool
 	var policy string
-	err = a.pool.QueryRow(ctx, `SELECT s.submitted_by=$2,cp.verdict_visibility FROM submissions s JOIN contest_problems cp ON cp.id=s.contest_problem_id WHERE s.id=$1`, id, user).Scan(&owner, &policy)
+	err = a.pool.QueryRow(ctx, `SELECT s.submitted_by=$2,cp.verdict_visibility,c.hidden FROM submissions s JOIN contest_problems cp ON cp.id=s.contest_problem_id JOIN contests c ON c.id=s.contest_id WHERE s.id=$1`, id, user).Scan(&owner, &policy, &hidden)
 	if err != nil {
 		return sub, "", false, err
 	}
@@ -779,7 +878,7 @@ func (a *api) submissionAccess(ctx context.Context, user, id string) (judging.Su
 	if err != nil {
 		return sub, "", false, err
 	}
-	if !owner && !manager {
+	if !manager && (hidden || !owner) {
 		return sub, "", false, catalog.ErrDenied
 	}
 	if manager {

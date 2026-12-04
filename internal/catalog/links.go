@@ -14,6 +14,7 @@ import (
 type LinkInput struct {
 	ContestID string `json:"contest_id"`
 	Position  int    `json:"position"`
+	Hidden    *bool  `json:"hidden,omitempty"`
 }
 
 func (m Manager) RemoveParticipant(ctx context.Context, actor, contest, user string) error {
@@ -33,7 +34,7 @@ func (m Manager) RemoveParticipant(ctx context.Context, actor, contest, user str
 		return db.Audit(ctx, tx, actor, "contest.participant.remove", contest)
 	})
 }
-func (m Manager) Link(ctx context.Context, user, course, contest string, position int, remove bool) error {
+func (m Manager) Link(ctx context.Context, user, course, contest string, position int, remove bool, hidden *bool) error {
 	if err := m.Require(ctx, user, "can_manage", "course", course); err != nil {
 		return err
 	}
@@ -58,18 +59,30 @@ func (m Manager) Link(ctx context.Context, user, course, contest string, positio
 			if _, err := tx.Exec(ctx, `INSERT INTO course_contests(course_id,contest_id,position) VALUES($1,$2,$3) ON CONFLICT(course_id,contest_id) DO UPDATE SET position=excluded.position`, course, contest, position); err != nil {
 				return err
 			}
+			if hidden != nil {
+				if _, err := tx.Exec(ctx, `UPDATE contests SET hidden=$2 WHERE id=$1`, contest, *hidden); err != nil {
+					return err
+				}
+			}
 			if err := enrollCourseStudents(ctx, tx, course, contest, ""); err != nil {
 				return err
 			}
 		}
-		return authorization.Enqueue(ctx, tx, authorization.Tuple{User: "course:" + course, Relation: "course", Object: "contest:" + contest}, remove)
+		if err := authorization.Enqueue(ctx, tx, authorization.Tuple{User: "course:" + course, Relation: "course", Object: "contest:" + contest}, remove); err != nil {
+			return err
+		}
+		action := "course.contest.link"
+		if remove {
+			action = "course.contest.unlink"
+		}
+		return db.Audit(ctx, tx, user, action, contest)
 	})
 }
 func (m Manager) CourseContests(ctx context.Context, user, course string) ([]Item, error) {
 	if err := m.Require(ctx, user, "can_view", "course", course); err != nil {
 		return nil, err
 	}
-	rows, err := m.Pool.Query(ctx, `SELECT c.id,c.title,c.description,c.created_at,c.status,c.starts_at,c.ends_at FROM contests c JOIN course_contests l ON l.contest_id=c.id WHERE l.course_id=$1 AND c.archived_at IS NULL ORDER BY l.position,c.id LIMIT 250`, course)
+	rows, err := m.Pool.Query(ctx, `SELECT c.id,c.title,c.description,c.created_at,c.status,c.starts_at,c.ends_at,c.hidden FROM contests c JOIN course_contests l ON l.contest_id=c.id JOIN courses cr ON cr.id=l.course_id WHERE l.course_id=$1 AND c.archived_at IS NULL AND cr.archived_at IS NULL ORDER BY l.position,c.id`, course)
 	if err != nil {
 		return nil, err
 	}
@@ -86,9 +99,42 @@ func (m Manager) CourseContests(ctx context.Context, user, course string) ([]Ite
 		if !can {
 			continue
 		}
-		out = append(out, item.dto(false))
+		manager, err := m.Allowed(ctx, user, "can_manage", "contest", item.ID)
+		if err != nil {
+			return nil, err
+		}
+		if item.Hidden && !manager {
+			continue
+		}
+		out = append(out, item.dto(manager))
+		if len(out) == 250 {
+			break
+		}
 	}
 	return out, nil
+}
+
+func (m Manager) SetCourseContestHidden(ctx context.Context, user, course, contest string, hidden bool) error {
+	if err := m.Require(ctx, user, "can_manage", "course", course); err != nil {
+		return err
+	}
+	if err := m.Require(ctx, user, "can_manage", "contest", contest); err != nil {
+		return err
+	}
+	return db.Tx(ctx, m.Pool, func(tx pgx.Tx) error {
+		if err := lockCourse(ctx, tx, course); err != nil {
+			return err
+		}
+		res, err := tx.Exec(ctx, `UPDATE contests SET hidden=$3 WHERE id=$2 AND archived_at IS NULL
+			AND EXISTS (SELECT FROM course_contests WHERE course_id=$1 AND contest_id=$2)`, course, contest, hidden)
+		if err != nil {
+			return err
+		}
+		if res.RowsAffected() != 1 {
+			return pgx.ErrNoRows
+		}
+		return db.Audit(ctx, tx, user, "contest.visibility", contest)
+	})
 }
 
 func (m Manager) RegisterCourse(ctx context.Context, user, course string) error {
@@ -112,6 +158,7 @@ func (m Manager) RegisterCourse(ctx context.Context, user, course string) error 
 
 type Settings struct {
 	Status               string     `json:"status"`
+	Hidden               *bool      `json:"hidden,omitempty"`
 	StartsAt             *time.Time `json:"starts_at"`
 	EndsAt               *time.Time `json:"ends_at"`
 	SelfRegistration     bool       `json:"self_registration"`
@@ -130,21 +177,18 @@ func (m Manager) Settings(ctx context.Context, user, id string, in *Settings) (o
 		return
 	}
 	if in == nil {
-		err = m.Pool.QueryRow(ctx, `SELECT c.status,c.starts_at,c.ends_at,s.self_registration,s.scoreboard_visibility,s.max_queued_submissions FROM contests c JOIN contest_settings s ON s.contest_id=c.id WHERE c.id=$1 AND c.archived_at IS NULL`, id).Scan(&out.Status, &out.StartsAt, &out.EndsAt, &out.SelfRegistration, &out.ScoreboardVisibility, &out.MaxQueuedSubmissions)
+		err = m.Pool.QueryRow(ctx, `SELECT c.status,c.starts_at,c.ends_at,s.self_registration,s.scoreboard_visibility,s.max_queued_submissions,c.hidden FROM contests c JOIN contest_settings s ON s.contest_id=c.id WHERE c.id=$1 AND c.archived_at IS NULL`, id).Scan(&out.Status, &out.StartsAt, &out.EndsAt, &out.SelfRegistration, &out.ScoreboardVisibility, &out.MaxQueuedSubmissions, &out.Hidden)
 		return
 	}
 	if (in.Status != "draft" && in.Status != "open" && in.Status != "closed") || (in.ScoreboardVisibility != "private" && in.ScoreboardVisibility != "contest") || (in.StartsAt != nil && in.EndsAt != nil && !in.EndsAt.After(*in.StartsAt)) || (in.MaxQueuedSubmissions != nil && *in.MaxQueuedSubmissions < 1) {
 		return out, ErrSettings
 	}
 	err = db.Tx(ctx, m.Pool, func(tx pgx.Tx) error {
-		res, err := tx.Exec(ctx, `UPDATE contests SET status=$2,starts_at=$3,ends_at=$4 WHERE id=$1 AND archived_at IS NULL`, id, in.Status, in.StartsAt, in.EndsAt)
-		if err != nil {
+		if err := tx.QueryRow(ctx, `UPDATE contests SET status=$2,starts_at=$3,ends_at=$4,hidden=coalesce($5,hidden)
+			WHERE id=$1 AND archived_at IS NULL RETURNING hidden`, id, in.Status, in.StartsAt, in.EndsAt, in.Hidden).Scan(&in.Hidden); err != nil {
 			return err
 		}
-		if res.RowsAffected() != 1 {
-			return pgx.ErrNoRows
-		}
-		if _, err = tx.Exec(ctx, `UPDATE contest_settings SET self_registration=$2,scoreboard_visibility=$3,max_queued_submissions=$4 WHERE contest_id=$1`, id, in.SelfRegistration, in.ScoreboardVisibility, in.MaxQueuedSubmissions); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE contest_settings SET self_registration=$2,scoreboard_visibility=$3,max_queued_submissions=$4 WHERE contest_id=$1`, id, in.SelfRegistration, in.ScoreboardVisibility, in.MaxQueuedSubmissions); err != nil {
 			return err
 		}
 		return db.Audit(ctx, tx, user, "contest.settings", id)

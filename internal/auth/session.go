@@ -16,10 +16,11 @@ import (
 )
 
 type User struct {
-	ID     string `json:"id"`
-	Name   string `json:"display_name"`
-	Email  string `json:"email"`
-	Avatar string `json:"avatar_url"`
+	ID      string `json:"id"`
+	Name    string `json:"display_name"`
+	Email   string `json:"email"`
+	Avatar  string `json:"avatar_url"`
+	IsAdmin bool   `json:"is_admin"`
 }
 
 type Sessions struct {
@@ -89,7 +90,10 @@ func (s *Sessions) Callback(w http.ResponseWriter, r *http.Request) error {
 			}
 		}
 		_, err = tx.Exec(r.Context(), `INSERT INTO auth_sessions(session_token_hash,user_id,expires_at) VALUES($1,$2,now()+interval '12 hours')`, hash(raw), id)
-		return err
+		if err != nil {
+			return err
+		}
+		return bootstrapAdmin(r.Context(), tx, id)
 	})
 	if err != nil {
 		return err
@@ -97,6 +101,15 @@ func (s *Sessions) Callback(w http.ResponseWriter, r *http.Request) error {
 	s.cookie(w, "podtest_session", raw, int((12 * time.Hour).Seconds()))
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 	return nil
+}
+
+func bootstrapAdmin(ctx context.Context, tx pgx.Tx, user string) error {
+	// The unique bootstrap entry serializes concurrent first sign-ins. It is
+	// retained so that ordinary sign-in can never grant admin again.
+	_, err := tx.Exec(ctx, `INSERT INTO site_admins(user_id,bootstrap)
+		SELECT $1,true WHERE NOT EXISTS (SELECT FROM site_admins WHERE bootstrap)
+		ON CONFLICT DO NOTHING`, user)
+	return err
 }
 
 func upsertIdentity(ctx context.Context, tx pgx.Tx, i Identity) (string, error) {
@@ -128,7 +141,9 @@ func (s *Sessions) Current(r *http.Request) (User, string, error) {
 		return User{}, "", err
 	}
 	var user User
-	err = s.pool.QueryRow(r.Context(), `SELECT u.id,u.display_name,u.email,u.avatar_url FROM auth_sessions s JOIN users u ON u.id=s.user_id WHERE s.session_token_hash=$1 AND s.expires_at>now() AND s.revoked_at IS NULL AND u.status='active'`, hash(c.Value)).Scan(&user.ID, &user.Name, &user.Email, &user.Avatar)
+	err = s.pool.QueryRow(r.Context(), `SELECT u.id,u.display_name,u.email,u.avatar_url,a.user_id IS NOT NULL
+		FROM auth_sessions s JOIN users u ON u.id=s.user_id LEFT JOIN site_admins a ON a.user_id=u.id
+		WHERE s.session_token_hash=$1 AND s.expires_at>now() AND s.revoked_at IS NULL AND u.status='active'`, hash(c.Value)).Scan(&user.ID, &user.Name, &user.Email, &user.Avatar, &user.IsAdmin)
 	if err != nil {
 		return User{}, "", err
 	}

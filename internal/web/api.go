@@ -62,6 +62,7 @@ func Router(pool *pgxpool.Pool, sessions *auth.Sessions, authz *authorization.Ma
 		r.Group(func(p chi.Router) {
 			p.Use(a.protected)
 			p.Get("/me", a.me)
+			p.Route("/admin", a.adminRoutes)
 			p.Get("/courses", a.list("course"))
 			p.Post("/courses", a.create("course"))
 			p.Get("/courses/{id}", a.get("course"))
@@ -70,6 +71,7 @@ func Router(pool *pgxpool.Pool, sessions *auth.Sessions, authz *authorization.Ma
 			p.Get("/courses/{id}/contests", a.courseContests)
 			p.Post("/courses/{id}/register", a.registerCourse)
 			p.Post("/courses/{id}/contests", a.courseAddContest)
+			p.Patch("/courses/{id}/contests/{contestId}", a.courseContestVisibility)
 			p.Delete("/courses/{id}/contests/{contestId}", a.courseRemoveContest)
 			p.Get("/courses/{id}/members", a.listRoles("course"))
 			p.Put("/courses/{id}/members/{userId}/{role}", a.role("course", false))
@@ -107,9 +109,11 @@ func Router(pool *pgxpool.Pool, sessions *auth.Sessions, authz *authorization.Ma
 			p.Get("/contests/{id}/materials", a.contestMaterials)
 			p.Get("/contests/{id}/materials/{materialId}/attachment", a.materialAttachment)
 			p.Patch("/contests/{id}/materials/{materialId}/attachment", a.changeMaterialSettings)
+			p.Delete("/contests/{id}/materials/{materialId}/attachment", a.detachMaterial)
 			p.Put("/contests/{id}/materials/{materialId}/attachment/revision", a.changeMaterialRevision)
 			p.Post("/materials", a.createMaterial)
 			p.With(a.resource("material", "can_view")).Get("/materials/{id}", a.getMaterial)
+			p.With(a.resource("material", "can_edit")).Patch("/materials/{id}", a.updateMaterial)
 			p.With(a.resource("material", "can_view")).Get("/materials/{id}/revisions", a.materialHistory)
 			p.With(a.resource("material", "can_edit")).Post("/materials/{id}/revisions", a.createMaterialRevision)
 			p.Post("/materials/render", a.renderPreview)
@@ -133,6 +137,7 @@ func Router(pool *pgxpool.Pool, sessions *auth.Sessions, authz *authorization.Ma
 			p.Get("/contests/{id}/problems/{problemId}", a.task)
 			p.Delete("/contests/{id}/problems/{problemId}", a.detachProblem)
 			p.With(a.resource("problem", "can_edit")).Put("/problems/{id}/revisions/{revisionId}/statements/{locale}", a.setStatement)
+			p.With(a.resource("problem", "can_edit")).Get("/problems/{id}/revisions/{revisionId}/languages", a.revisionLanguages)
 			p.With(a.resource("problem", "can_edit")).Put("/problems/{id}/revisions/{revisionId}/languages/{code}", a.setLanguage)
 			p.With(a.resource("problem", "can_edit")).Delete("/problems/{id}/revisions/{revisionId}/languages/{code}", a.setLanguage)
 			p.With(a.resource("problem", "can_edit")).Put("/problems/{id}/revisions/{revisionId}/package", a.setPackage)
@@ -249,15 +254,18 @@ func (a *api) ready(w http.ResponseWriter, r *http.Request) {
 }
 func (a *api) me(w http.ResponseWriter, r *http.Request) {
 	u := a.principal(r)
-	json(w, 200, map[string]any{"id": u.ID, "display_name": u.Name, "email": u.Email, "avatar_url": u.Avatar})
+	json(w, 200, u)
 }
 func (a *api) list(typ string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()
 		var page catalog.Page
 		var err error
-		if scope := query.Get("scope"); typ == "course" && (scope == "mine" || scope == "open") {
-			page, err = a.catalog.CourseDirectory(r.Context(), a.principalID(r), query.Get("after"), scope == "open")
+		scope := query.Get("scope")
+		if scope == "workspace" && (typ == "course" || typ == "contest" || typ == "problem") {
+			page, err = a.catalog.ListWorkspace(r.Context(), a.principalID(r), typ, query.Get("after"))
+		} else if typ == "course" && (scope == "mine" || scope == "open" || scope == "archived") {
+			page, err = a.catalog.CourseDirectory(r.Context(), a.principalID(r), query.Get("after"), scope)
 		} else {
 			page, err = a.catalog.List(r.Context(), a.principalID(r), typ, query.Get("after"))
 		}
@@ -328,14 +336,32 @@ func (a *api) courseAddContest(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &in) {
 		return
 	}
-	if err := a.catalog.Link(r.Context(), a.principal(r).ID, chi.URLParam(r, "id"), in.ContestID, in.Position, false); err != nil {
+	if err := a.catalog.Link(r.Context(), a.principal(r).ID, chi.URLParam(r, "id"), in.ContestID, in.Position, false, in.Hidden); err != nil {
 		a.failure(w, r, err)
 		return
 	}
 	w.WriteHeader(204)
 }
 func (a *api) courseRemoveContest(w http.ResponseWriter, r *http.Request) {
-	if err := a.catalog.Link(r.Context(), a.principal(r).ID, chi.URLParam(r, "id"), chi.URLParam(r, "contestId"), 0, true); err != nil {
+	if err := a.catalog.Link(r.Context(), a.principal(r).ID, chi.URLParam(r, "id"), chi.URLParam(r, "contestId"), 0, true, nil); err != nil {
+		a.failure(w, r, err)
+		return
+	}
+	w.WriteHeader(204)
+}
+
+func (a *api) courseContestVisibility(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Hidden *bool `json:"hidden"`
+	}
+	if !decode(w, r, &in) {
+		return
+	}
+	if in.Hidden == nil {
+		problemErr(w, r, 422, "invalid_visibility", "hidden is required")
+		return
+	}
+	if err := a.catalog.SetCourseContestHidden(r.Context(), a.principalID(r), chi.URLParam(r, "id"), chi.URLParam(r, "contestId"), *in.Hidden); err != nil {
 		a.failure(w, r, err)
 		return
 	}

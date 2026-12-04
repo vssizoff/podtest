@@ -174,7 +174,13 @@ INVOKER_CLIENT_CA=/home/podtest/.config/podtest/ca.crt
 
 ### 2.3. Invoker и Grader
 
-Загрузите проверенные образы по `registry/name@sha256:…` в **rootless storage пользователя сервиса**. В конфиг вставляйте не тег и не digest манифеста, а локальный ID, возвращаемый `podman image inspect --format '{{.Id}}' "$IMAGE_REF"`. Standard требует Shell (`/bin/sh`) и JavaScript (`/usr/local/bin/node`); Lua v1 — Shell. Для дополнительных языков и testlib подготовьте образы с `/usr/local/bin/g++` и/или `/usr/local/bin/python3.14`. Grader нужен доверенный образ с `python3` в `PATH`.
+Загрузите проверенные образы по `registry/name@sha256:…` в **rootless storage пользователя сервиса**. Используйте локальный ID, возвращаемый `podman image inspect --format '{{.Id}}' "$IMAGE_REF"`. Standard требует Shell (`/bin/sh`) и JavaScript (`/usr/local/bin/node`); Lua сохраняет Shell для старых задач. Для дополнительных языков и testlib подготовьте образы с `/usr/local/bin/g++` и/или `/usr/local/bin/python3.14`. Grader нужен доверенный образ с `python3` в `PATH`.
+
+Для собственных языков Scripted Lua обновите API, artifact-control и все Lua Invokers, затем задайте `JUDGING_ENABLE_LUA_IMAGES=true` в окружении Compose. В черновике автор задаёт локальный ID либо `registry.example.org/team/image@sha256:…` и массив аргументов с абсолютным путём к исполняемому файлу. Для автоматической загрузки настройте `PODTEST_LUA_REGISTRIES` (список хостов через запятую) на каждом Lua Invoker. Используйте доверенные registry и выделенное хранилище Podman с квотой: загруженные базовые образы сохраняются в локальном кэше.
+
+Авторский Containerfile поддерживает `FROM $BASE` и явные `COPY <file> /<destination>`; файлы берутся из `build/<language-code>/` в ZIP ревизии. Сборка выполняется на Invoker без сети; `RUN`, `ADD` и многостадийная сборка пока не поддерживаются. `container_open('solution/source')` предоставляет исходник по пути `/podtest-source` только для чтения.
+
+Для объявления языка в ZIP используйте [`scripted_lua.json`](../docs/scripted-lua.md) и отдельный Containerfile в `build/<language-code>/`. Временный образ удаляется после прогона; базовый образ остаётся в локальном кэше.
 
 `standard/invoker.json` (для `lua/` поменяйте UUID и `state_dir`):
 

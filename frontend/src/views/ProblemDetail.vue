@@ -7,6 +7,7 @@ import TermButton from '../components/termui/TermButton.vue'
 
 type Revision = { id: string; revision_number: number; status: string; execution_format: string; older_pins: number }
 type Statement = { locale: string; source?: string; html: string; format?: string }
+type RevisionLanguage = { code: string; title: string }
 const path = `/problems/${String(useRoute().params.id)}`
 const problem = ref<Problem>()
 const revisions = ref<Revision[]>([])
@@ -21,6 +22,7 @@ const busy = ref(false)
 const draftFormat = ref('standard')
 const graderMode = ref('')
 const language = ref('posix_sh')
+const enabledLanguages = ref<RevisionLanguage[]>([])
 const packageFiles = ref<string[]>([])
 const packageName = ref('')
 const packageText = ref('')
@@ -41,9 +43,16 @@ async function list() {
 }
 
 async function select(item: Revision) {
-  const data = await api<Page<Statement>>(`${path}/revisions/${item.id}/statements`)
+  const base = `${path}/revisions/${item.id}`
+  const [data, languages] = await Promise.all([
+    api<Page<Statement>>(`${base}/statements`),
+    item.status === 'draft' && (problem.value?.can_edit || problem.value?.can_manage)
+      ? api<Page<RevisionLanguage>>(`${base}/languages`) : undefined,
+  ])
   revision.value = item
   statements.value = data.items
+  enabledLanguages.value = languages?.items ?? []
+  language.value = 'posix_sh'
   const english = data.items.find(s => s.locale === 'en')
   source.value = english?.source ?? ''
   statementFormat.value = english?.format ?? 'markdown'
@@ -108,10 +117,12 @@ const saveStatement = () => run(async () => {
   message.value = 'Statement saved.'
 })
 
-const changeLanguage = (method: 'PUT' | 'DELETE') => run(async () => {
+const changeLanguage = (method: 'PUT' | 'DELETE', code = language.value) => run(async () => {
   if (!revision.value) return
-  await api(`${revisionPath(revision.value)}/languages/${language.value}`, { method })
-  message.value = `${language.value} ${method === 'PUT' ? 'enabled' : 'removed'}.`
+  const url = `${revisionPath(revision.value)}/languages`
+  await api(`${url}/${encodeURIComponent(code)}`, { method })
+  enabledLanguages.value = (await api<Page<RevisionLanguage>>(url)).items
+  message.value = `${code} ${method === 'PUT' ? 'enabled' : 'removed'}.`
 })
 
 const upload = () => run(async () => {
@@ -137,7 +148,7 @@ const publish = () => run(async () => {
 </script>
 
 <template>
-  <RouterLink to="/authoring">← Workspace</RouterLink>
+  <RouterLink to="/authoring/problems">← Workspace</RouterLink>
   <section v-if="problem" class="page-head">
     <p class="eyebrow">PROBLEM</p><h1>{{ problem.title }}</h1><p>{{ problem.description }}</p>
   </section>
@@ -150,7 +161,7 @@ const publish = () => run(async () => {
     <div class="button-line">
       <TermButton v-for="item in revisions" :key="item.id" :variant="revision?.id === item.id ? 'primary' : 'plain'" :disabled="busy" @click="run(() => select(item))">#{{ item.revision_number }} · {{ item.status }}</TermButton>
     </div>
-    <form v-if="problem.can_manage" class="editor-form compact-form" @submit.prevent="create">
+    <form v-if="problem.can_edit || problem.can_manage" class="editor-form compact-form" @submit.prevent="create">
       <label class="term-field"><span>Draft format</span><select v-model="draftFormat"><option value="standard">Standard</option><option value="scripted_lua">Scripted Lua</option></select></label>
       <label class="term-field"><span>Grader trigger</span><select v-model="graderMode"><option value="">Disabled</option><option value="manual">Manual</option><option value="automatic_submission">Automatic preview</option></select></label>
       <TermButton type="submit" :disabled="busy">New revision draft</TermButton>
@@ -158,19 +169,25 @@ const publish = () => run(async () => {
     <template v-if="revision">
       <p>{{ revision.execution_format }} · {{ revision.status }}</p>
       <p v-if="revision.older_pins" class="muted">{{ revision.older_pins }} contest links still pin older revisions.</p>
-      <template v-if="problem.can_manage && revision.status === 'draft'">
+      <template v-if="(problem.can_edit || problem.can_manage) && revision.status === 'draft'">
         <form class="editor-form compact-form" @submit.prevent="saveStatement">
           <label class="term-field"><span>Statement format</span><select v-model="statementFormat" :disabled="busy"><option value="markdown">Markdown</option><option value="latex">LaTeX formula</option><option value="polygon_latex">LaTeX with prose (Polygon)</option></select></label>
           <label class="term-field"><span>English statement</span><textarea v-model="source" rows="8" required :disabled="busy" /></label>
           <TermButton type="submit" :disabled="busy || !source.trim()">Save statement</TermButton>
         </form>
         <div class="editor-form compact-form">
-          <label class="term-field"><span>Language</span><select v-model="language"><option v-for="code in ['posix_sh', 'javascript', 'cpp23', 'python314', 'python3', 'cpp17', 'java17']" :key="code">{{ code }}</option></select></label>
+          <label class="term-field"><span>Built-in language</span><select v-model="language"><option v-for="code in revision.execution_format === 'scripted_lua' ? ['posix_sh'] : ['posix_sh', 'javascript', 'cpp23', 'python314', 'python3', 'cpp17', 'java17']" :key="code">{{ code }}</option></select></label>
           <TermButton :disabled="busy" @click="changeLanguage('PUT')">Enable language</TermButton>
-          <TermButton :disabled="busy" @click="changeLanguage('DELETE')">Remove language</TermButton>
+          <ul v-if="enabledLanguages.length">
+            <li v-for="item in enabledLanguages" :key="item.code">
+              {{ item.title }} ({{ item.code }})
+              <TermButton :disabled="busy" @click="changeLanguage('DELETE', item.code)">Remove</TermButton>
+            </li>
+          </ul>
         </div>
-        <form :key="revision.id" class="editor-form compact-form" @submit.prevent="upload">
-          <p>Upload a ZIP up to 16 MiB with <code>{{ revision.execution_format === 'standard' ? 'standard.json' : 'runner.lua' }}</code> at the root and all referenced test files.</p>
+         <form :key="revision.id" class="editor-form compact-form" @submit.prevent="upload">
+           <p>Upload a ZIP up to 16 MiB with <code>{{ revision.execution_format === 'standard' ? 'standard.json' : 'runner.lua' }}</code> at the root and all referenced test files.</p>
+           <p v-if="revision.execution_format === 'scripted_lua'">Define custom languages in the <code>languages</code> array of <code>scripted_lua.json</code> at the ZIP root.</p>
           <input type="file" aria-label="Execution package ZIP" accept=".zip,application/zip" :disabled="busy" @change="file = ($event.target as HTMLInputElement).files?.[0]">
           <TermButton type="submit" :disabled="busy || !file">Upload ZIP</TermButton>
         </form>

@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "languages": [
+    {
+      "code": "python_fastapi",
+      "title": "Python 3.12 (FastAPI)",
+      "image": "REPLACE_WITH_LOCAL_IMAGE_ID_OR_PINNED_REFERENCE",
+      "argv": ["/usr/local/bin/python", "-B", "/opt/check_ping.py", "/podtest-source"],
+      "containerfile": "Containerfile"
+    }
+  ]
+}

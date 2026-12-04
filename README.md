@@ -23,6 +23,8 @@ podman-compose --env-file deploy/dev.env -f compose.yaml -f compose.dev.yaml dow
 
 Скрипт запуска собирает образы, запускает инфраструктуру, выполняет одноразовые миграции PostgreSQL и OpenFGA, создаёт бакет и загружает модель авторизации. API и worker запускаются после успешного завершения этих команд. Поэтапный запуск учитывает поведение `podman-compose` 1.6, который передаёт завершившиеся контейнеры в `podman --requires`. Повторный запуск сохраняет данные в именованных томах.
 
+В dev-профиле можно публиковать задачи Scripted Lua с собственными языками из ZIP. Для исполнения посылок используйте dev-стенд с Lua Invoker.
+
 Не заменяйте dev-скрипт на `podman-compose up -d --force-recreate`: эта команда не загружает `deploy/dev.env` и может не запустить зависимости после миграций. Если уже запускали основной Compose напрямую, выполните `podman-compose down` без `-v`, затем `sh deploy/up.sh --dev`. Если порт 8088 занят другим Compose-проектом, сначала остановите именно этот проект.
 
 ## Dev-стенд с Invoker
@@ -70,6 +72,12 @@ podman-compose -p podtest-dev --env-file deploy/dev.env -f compose.yaml -f compo
 
 Скопируйте `.env.example` в `.env` и заполните пароль PostgreSQL, `DATABASE_URL`, ключи S3 и параметры OIDC. Не используйте локальное значение пароля `podtest-local-db` вне dev-среды. Укажите HTTPS origin в `PUBLIC_URL` и зарегистрируйте `${PUBLIC_URL}/auth/callback` в OIDC-провайдере. Для основного Compose настройте завершение TLS перед HTTP-портом Nginx и оставьте этот порт доступным только TLS-прокси. Запустите `sh deploy/up.sh`. Порты PostgreSQL, OpenFGA, NATS и MinIO остаются внутри сети Compose.
 
+### Администрирование
+
+Первый пользователь, успешно вошедший через OIDC, получает права администратора. При обновлении существующей базы выбирается пользователь с самой ранней сохранённой сессией. На новом стенде войдите под нужным аккаунтом до открытия доступа остальным пользователям.
+
+В **Admin → Users** можно назначать администратора из уже входивших пользователей. В **Admin → Invokers** видны все Invoker с зарегистрированным heartbeat: `online` — свежий heartbeat и ненулевая ёмкость, `unavailable` — свежий heartbeat без доступной для планирования ёмкости, `offline` — heartbeat не обновлялся 30 секунд. Во вкладках **Courses**, **Contests** и **Problems** доступны полные списки, а в **Submissions** — посылки и общая длина очереди с временем самой старой ожидающей записи.
+
 ## Проверки
 
 В **Theory** смена закреплённой ревизии существующего материала не изменяет видимость или позицию. Для них используйте отдельное действие **Edit attachment settings**.
@@ -82,7 +90,8 @@ podman-compose -p podtest-dev --env-file deploy/dev.env -f compose.yaml -f compo
 
 ### Lua и Grader
 
-- Lua-допуск включается при публикации с `JUDGING_ENABLE_LUA=true` только для runner API v1 с единственным языком `posix_sh`. Старую диагностическую ревизию нужно переиздать и закрепить заново. Неподдерживаемые ревизии возвращают `409 execution_unavailable` на отправку и rejudge. Развёртывайте миграции и Backend до обновления Invoker.
+- Собственные языки можно описать в файлах ZIP: [формат пакета `scripted_lua`](docs/scripted-lua.md) и [пример HTTP Ping на FastAPI](examples/http-ping-fastapi/README.md).
+- Lua-допуск включается при публикации с `JUDGING_ENABLE_LUA=true`. Для собственных языков обновите Backend и Lua Invokers, затем включите `JUDGING_ENABLE_LUA_IMAGES=true`. Автор может указать локальный ID или образ из настроенного registry по digest, аргументы запуска и необязательный Containerfile с `FROM` и `COPY`. Скрипт вызывает `container_open('solution/source')`; Invoker запускает команду выбранного языка и монтирует исходник только для чтения по пути `/podtest-source`. Старые задачи с `posix_sh` сохраняют прежнее поведение. Настройки описаны в [инструкции развёртывания](deploy/DEPLOYMENT.md#23-invoker-и-grader).
 - Lua Invoker собирается с `-Dartifact-control=true -Dstandard-worker=true -Dlua-runner=true` и запускается как `serve-lua`; нужны Bubblewrap, `PODTEST_LUA_RUNNER`, `PODTEST_LUA_LIBRARIES` (разделённые двоеточием абсолютные пути зависимостей runner) и `PODTEST_STANDARD_SH_IMAGE_ID`. Standard и Lua используют разные durable consumers и отдельные каталоги состояния Invoker.
 - Grader запускается отдельно от Compose: используйте `deploy/podtest-grader.service` как пользовательский systemd unit на узле с rootless Podman. Установите Backend в `~/.local/bin/backend`, а в `~/.config/podtest/grader.env` (права `0600`) задайте `DATABASE_URL`, `S3_URL`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, при необходимости `SSL_CERT_FILE`, и `GRADER_IMAGE_ID` — ID локально установленного доверенного Python-образа. Запускайте после миграций. Подключайте worker к PostgreSQL и MinIO по приватному маршруту; не публикуйте эти порты в интернет. Сервис не требует проброса сокета Podman в Backend.
 - Включите **Grader trigger** при создании черновика. Добавьте `grader.py` в корень ZIP либо через **Edit package files**. При публикации скрипт сохраняется отдельно от пакета Invoker и привязывается к ревизии. Функция `grade(snapshot)` получает `run`, `participants` и `inputs` (ID посылки, попытки и участника, язык, итоговый вердикт и базовый балл). Она возвращает `{"scores": [{"participant_id": "…", "contest_problem_id": "…", "score": "0.75"}], "log": "…"}`; для каждого участника снимка нужно явно вернуть один балл. Исходники и тестовые ресурсы в снимок не входят. Python получает данные через stdin, без сети, capability-токена и учётных данных.

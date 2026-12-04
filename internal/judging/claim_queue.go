@@ -36,7 +36,9 @@ func reserveQueued(ctx context.Context, tx pgx.Tx, req *pb.RunLease) error {
 	}
 	var eligible bool
 	var executionFormat string
-	err = tx.QueryRow(ctx, `SELECT `+problem.RunnableRevisionSQL+`,r.execution_format
+	err = tx.QueryRow(ctx, `SELECT `+problem.RunnableRevisionSQL+`,CASE
+		WHEN r.execution_format='scripted_lua' AND EXISTS (SELECT FROM jsonb_each(r.manifest->'lua_runtimes') AS runtime WHERE runtime.value ? 'containerfile' OR runtime.value->>'image' LIKE '%@%' OR runtime.value->>'image' LIKE 'sha256:%') THEN 'scripted_lua_recipes'
+		WHEN r.execution_format='scripted_lua' AND r.manifest ? 'lua_runtimes' THEN 'scripted_lua_images' ELSE r.execution_format END
 		FROM judging_attempts j JOIN problem_revisions r ON r.id=j.target_problem_revision_id WHERE j.id=$1`, req.AttemptId).Scan(&eligible, &executionFormat)
 	if err != nil {
 		return err
@@ -47,8 +49,8 @@ func reserveQueued(ctx context.Context, tx pgx.Tx, req *pb.RunLease) error {
 	// Serialize reservations across concurrent Claims from the same Invoker.
 	var capacity, load int
 	err = tx.QueryRow(ctx, `SELECT capacity,load FROM invokers WHERE id=$1 AND protocol_version=1
-		AND $2=ANY(capabilities) AND last_heartbeat>clock_timestamp()-interval '30 seconds'
-		FOR UPDATE`, req.InvokerId, executionFormat).Scan(&capacity, &load)
+		AND $2=ANY(capabilities) AND last_heartbeat>clock_timestamp()-make_interval(secs => $3::int)
+		FOR UPDATE`, req.InvokerId, executionFormat, InvokerHeartbeatMaxAgeSeconds).Scan(&capacity, &load)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && load >= capacity) {
 		return status.Error(codes.ResourceExhausted, "no advertised capacity for execution format")
 	}

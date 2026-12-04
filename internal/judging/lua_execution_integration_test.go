@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -205,5 +206,53 @@ print('lua fixture completed')
 	must(err)
 	if len(items) != 1 || items[0].Status != "timeout" || containers() != "" {
 		t.Fatalf("unexpected Lua timeout recovery: %+v", items)
+	}
+
+	if packagePath := os.Getenv("PODTEST_LUA_FASTAPI_PACKAGE"); packagePath != "" {
+		manager.EnableLuaImages = true
+		fixture := filepath.Join("..", "..", "examples", "http-ping-fastapi")
+		archive, err := os.ReadFile(packagePath)
+		must(err)
+		solution, err := os.ReadFile(filepath.Join(fixture, "solution.py"))
+		must(err)
+		rev, err := manager.Create(ctx, task, problem.RevisionInput{Format: "scripted_lua"})
+		must(err)
+		_, err = pool.Exec(ctx, `INSERT INTO problem_statements(revision_id,locale,source,rendered_html,renderer_version,digest)
+			SELECT $1,locale,source,rendered_html,renderer_version,digest FROM problem_statements WHERE revision_id=$2`, rev.ID, revision.ID)
+		must(err)
+		must(manager.SetPackage(ctx, user, task, rev.ID, archive))
+		must(manager.Validate(ctx, task, rev.ID))
+		must(manager.Publish(ctx, user, task, rev.ID))
+		clone, err := manager.Create(ctx, task, problem.RevisionInput{Format: "scripted_lua", CloneFrom: rev.ID})
+		must(err)
+		must(manager.EditPackageFile(ctx, user, task, clone.ID, "scripted_lua.json", nil, true))
+		if err := manager.Validate(ctx, task, clone.ID); !errors.Is(err, problem.ErrIncomplete) {
+			t.Fatalf("clone without a language descriptor: want ErrIncomplete, got %v", err)
+		}
+		must(manager.SetPackage(ctx, user, task, clone.ID, archive))
+		must(manager.Validate(ctx, task, clone.ID))
+		must(manager.Publish(ctx, user, task, clone.ID))
+		must(manager.Switch(ctx, user, contest, cp, clone.ID))
+		for _, check := range []struct {
+			source []byte
+			want   string
+			score  string
+		}{
+			{solution, "accepted", "1.000000"},
+			{bytes.Replace(solution, []byte(`"pong"`), []byte(`"nope"`), 1), "wrong_answer", "0.000000"},
+		} {
+			sub, err := subs.Submit(ctx, user, contest, cp, "python_fastapi", check.source)
+			must(err)
+			must(dispatch(ctx, pool, js))
+			if out, err := command().CombinedOutput(); err != nil {
+				t.Fatalf("FastAPI worker: %v\n%s", err, out)
+			}
+			items, err := subs.Attempts(ctx, sub.ID, "manager")
+			must(err)
+			if len(items) != 1 || items[0].Status != "finished" || items[0].Verdict == nil || *items[0].Verdict != check.want || items[0].Score == nil || *items[0].Score != check.score {
+				t.Fatalf("want FastAPI verdict %q with score %s, got %+v", check.want, check.score, items)
+			}
+			t.Logf("FastAPI fixture: %s (%s)", check.want, check.score)
+		}
 	}
 }

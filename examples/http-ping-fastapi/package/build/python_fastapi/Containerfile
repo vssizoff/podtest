@@ -1,0 +1,2 @@
+FROM $BASE
+COPY check_ping.py /opt/check_ping.py
