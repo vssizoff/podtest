@@ -7,7 +7,7 @@
 - Все команды выполняются с главного сервера. Invoker-серверы обслуживаются только через Ansible по SSH.
 - Предполагается готовый SSH-доступ `admin@invoker` с главного сервера и `sudo` для `admin` на invoker.
 - Invoker-серверы подключаются к loopback-портам главного сервера через SSH-туннели, которые ставит Ansible.
-- Бинарники invoker собираются в контейнере CachyOS на главном сервере: у Fedora и CachyOS разные soname `liblua`, а версии gRPC могут отличаться. Такой бинарник запускается на invoker без пересборки.
+- Бинарники invoker собираются вне главного сервера: в GitHub Actions или на машине разработчика в контейнере CachyOS. У Fedora и CachyOS разные soname `liblua`, а версии gRPC могут отличаться, поэтому на главном сервере собирается только `backend`, а invoker получает готовые файлы.
 
 ## 0. Переменные
 
@@ -25,10 +25,10 @@ INVOKER_SHA=REPLACE_WITH_INVOKER_SHA         # 40-символьный SHA podte
 ## 1. Главный сервер (Fedora): пакеты и rootless Podman
 
 ```sh
-sudo dnf install -y podman podman-compose openssl curl python3 ansible-core git openssh-clients fuse-overlayfs
+sudo dnf install -y podman podman-compose openssl curl python3 ansible-core git golang openssh-clients fuse-overlayfs
 ```
 
-Сборка бинарников `backend` и invoker выполняется вне главного сервера: в GitHub Actions или на машине разработчика (раздел 3). Главному серверу нужны только готовые бинарники, Compose-файлы и Ansible.
+`golang` нужен для сборки host-бинарника `backend`, который запускают artifact-control и Grader; Compose-образ backend собирается внутри контейнера по `deploy/backend.Dockerfile`. Бинарники invoker собираются вне главного сервера — в GitHub Actions или на машине разработчика (раздел 3); главный сервер получает только готовые файлы invoker.
 
 ```sh
 sudo loginctl enable-linger admin
@@ -101,55 +101,52 @@ Invoker обращается к `127.0.0.1`, а SSH перенаправляет
 
 Юнит `podtest-tunnel.service` и порядок его запуска описаны в разделе 11. `After=podtest-tunnel.service` у invoker задаёт только порядок, но не готовность портов, поэтому invoker перезапускается при неудачном старте, а Ansible при deploy ждёт открытия портов. На одноузловом стенде, где invoker и app на одном хосте, туннель не нужен и будет конфликтовать с уже занятыми loopback-портами.
 
-## 3. Бинарники: сборка вне главного сервера
+## 3. Главный сервер: сборка backend и загрузка invoker
 
-Сборка бинарников `backend` и invoker не выполняется на главном сервере. Бинарники собираются в GitHub Actions или на машине разработчика, а на главный сервер копируются готовые файлы. На главном сервере нужен checkout Podtest для Compose-файлов, systemd-юнитов и Ansible:
+`backend` собирается на главном сервере из checkout Podtest. Бинарники invoker собираются вне главного сервера — в GitHub Actions или на машине разработчика — и копируются на главный сервер готовыми. На главном сервере нужен checkout Podtest для Compose-файлов, systemd-юнитов и Ansible:
 
 ```sh
 test -d ~/podtest || git clone <podtest-repo> ~/podtest
+mkdir -p "$RELEASE_DIR"
+
 cd ~/podtest
 git fetch --all
 git checkout "$PODTEST_SHA"
-mkdir -p "$RELEASE_DIR"
-```
-
-На машине разработчика задайте те же `PODTEST_SHA` и `INVOKER_SHA`, а также путь к главному серверу:
-
-```sh
-APP=admin@app.example.org
-RELEASE_DIR_ON_APP=/home/admin/podtest-release
-PODTEST_SHA=REPLACE_WITH_PODTEST_SHA
-INVOKER_SHA=REPLACE_WITH_INVOKER_SHA
 ```
 
 ### 3.1. Backend
 
-Соберите `backend` локально или возьмите его из артефакта workflow `Release pair` в репозитории Podtest:
+Соберите `backend` на главном сервере:
 
 ```sh
-git clone <podtest-repo> ~/podtest-build
-cd ~/podtest-build
-git fetch --all
-git checkout "$PODTEST_SHA"
+cd ~/podtest
 CGO_ENABLED=0 go test ./...
-CGO_ENABLED=0 go build -trimpath -o ./backend ./cmd/backend
-scp ./backend "$APP:$RELEASE_DIR_ON_APP/backend"
+CGO_ENABLED=0 go build -trimpath -o "$RELEASE_DIR/backend" ./cmd/backend
 ```
 
 ### 3.2. Invoker
 
 Invoker должен быть собран на CachyOS/Arch-библиотеках (важен soname `liblua.so.5.5`). Готовые бинарники собирает workflow `Build release binaries` в репозитории `podtestInvoker`. Артефакт называется `podtest-invoker-$INVOKER_SHA` и содержит `podtest-invoker`, `podtest-lua-runner`, `lua-libraries.txt`, `build-info.txt` и `SHA256SUMS`.
 
-Скачать артефакт можно через `gh`:
+Скачать артефакт можно на главном сервере через `gh`:
 
 ```sh
+INVOKER_RELEASE=$(mktemp -d)
 gh run list --repo vssizoff/podtestInvoker --workflow build-release.yml --commit "$INVOKER_SHA"
 gh run download --repo vssizoff/podtestInvoker RUN_ID \
-  --name "podtest-invoker-$INVOKER_SHA" --dir ./invoker-release
+  --name "podtest-invoker-$INVOKER_SHA" --dir "$INVOKER_RELEASE"
+cp "$INVOKER_RELEASE"/* "$RELEASE_DIR/"
+```
+
+Либо скачайте zip артефакта со страницы Actions на машине разработчика, распакуйте его в `./invoker-release` и скопируйте на главный сервер:
+
+```sh
+APP=admin@app.example.org
+RELEASE_DIR_ON_APP=/home/admin/podtest-release
 scp ./invoker-release/* "$APP:$RELEASE_DIR_ON_APP/"
 ```
 
-Либо скачайте zip артефакта со страницы Actions и распакуйте его в `./invoker-release`. Для локальной сборки на машине разработчика с rootless Podman или Docker:
+Для локальной сборки на машине разработчика с rootless Podman или Docker:
 
 ```sh
 git clone <invoker-repo> ~/podtestInvoker-build
@@ -782,7 +779,7 @@ RELEASE_DIR="$HOME/podtest-release-$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$RELEASE_DIR"
 ```
 
-Далее получить новые `backend` и бинарники invoker по разделу 3 для новых `PODTEST_SHA` и `INVOKER_SHA`. При изменении конфигов обновить файлы в `deploy/ansible/site/<host>/<format>/`. Запомните `$OLD_RELEASE_DIR`: он понадобится для отката.
+Далее выполнить раздел 3 с новыми `PODTEST_SHA` и `INVOKER_SHA`: собрать `backend` на главном сервере и получить готовые бинарники invoker. При изменении конфигов обновить файлы в `deploy/ansible/site/<host>/<format>/`. Запомните `$OLD_RELEASE_DIR`: он понадобится для отката.
 
 2. Обновить пакеты и runtime на invoker-серверах (раздел 9):
 
