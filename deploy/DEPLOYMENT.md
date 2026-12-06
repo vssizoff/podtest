@@ -53,13 +53,12 @@ mkdir -p "$RELEASE_DIR"
 go test ./...
 CGO_ENABLED=0 go build -trimpath -o "$RELEASE_DIR/backend" ./cmd/backend
 
-# В checkout podtestInvoker, Zig 0.17.1, libcurl и gRPC C (+ gpr), Lua headers/libs:
-zig build -Doptimize=ReleaseSafe -Dartifact-control=true -Dstandard-worker=true \
-  -Dlua-runner=true --prefix "$RELEASE_DIR"
-cp "$RELEASE_DIR/bin/podtest-invoker" "$RELEASE_DIR/bin/podtest-lua-runner" "$RELEASE_DIR/"
+# В checkout podtestInvoker: готовые CachyOS-бинарники из workflow
+# "Build release binaries" или deploy/build-release.sh на машине разработчика.
+deploy/build-release.sh "$RELEASE_DIR"
 ```
 
-Для Standard без Lua можно убрать `-Dlua-runner=true` и не копировать runner. Если gRPC установлен отдельно, укажите `-Dgrpc-prefix=/path/to/prefix`; обеспечьте загрузку доверенных библиотек на целевом хосте (проверьте `ldd`, при необходимости задайте `LD_LIBRARY_PATH` в env). Для Lua проверьте `zig build test-lua-runner -Dlua-runner=true` на совместимом хосте. Не отключайте sandbox для обхода ошибок запуска. В каталоге релиза проверьте/зафиксируйте `sha256sum backend podtest-invoker podtest-lua-runner`; при доставке сверяйте с доверенным манифестом. Храните предыдущий комплект и копии образов/конфигов, не полагайтесь на перезаписываемые Compose-теги.
+`deploy/build-release.sh` по умолчанию собирает в CachyOS-контейнере через rootless Podman или Docker; на CachyOS/Arch используйте `PODTEST_BUILD_NATIVE=1`. Не собирайте invoker на узле приложения. Для Standard без Lua задайте `PODTEST_LUA_RUNNER=0`. Если gRPC установлен отдельно, укажите `PODTEST_GRPC_PREFIX=/path/to/prefix`; обеспечьте загрузку доверенных библиотек на целевом хосте (проверьте `ldd`, при необходимости задайте `LD_LIBRARY_PATH` в env). Для Lua проверьте `zig build test-lua-runner -Dlua-runner=true` на совместимом хосте. Не отключайте sandbox для обхода ошибок запуска. В каталоге релиза проверьте/зафиксируйте `sha256sum backend podtest-invoker podtest-lua-runner`; при доставке сверяйте с доверенным манифестом. Храните предыдущий комплект и копии образов/конфигов, не полагайтесь на перезаписываемые Compose-теги.
 
 Образы Backend и Nginx по инструкции ниже собирает `podman-compose build` из зафиксированного checkout. Для воспроизводимых production-сборок фиксируйте также digests базовых образов Dockerfile; используйте доверенный Go/npm registry, не отключайте проверку TLS. Можно заранее доставить образы через `podman save`/`podman load` и назначить им имена, ожидаемые Compose (`localhost/podtest-backend:dev` и тег Nginx проекта `podtest`), тогда ручную сборку можно пропустить. `podtest-stack.service` **не** выполняет сборку при запуске.
 

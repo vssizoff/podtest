@@ -16,10 +16,8 @@
 ```sh
 PUBLIC_URL=https://judge.example.org
 RELEASE_DIR="$HOME/podtest-release"
-ZIG_DIR="$HOME/opt/zig-x86_64-linux-0.17.1"
 PODTEST_SHA=REPLACE_WITH_PODTEST_SHA         # 40-символьный SHA Podtest
 INVOKER_SHA=REPLACE_WITH_INVOKER_SHA         # 40-символьный SHA podtestInvoker
-CACHYOS_IMAGE=docker.io/cachyos/cachyos:latest
 ```
 
 `RELEASE_DIR` можно вынести в `/srv/podtest-release`, если каталог заранее создан с правами `admin`.
@@ -27,20 +25,10 @@ CACHYOS_IMAGE=docker.io/cachyos/cachyos:latest
 ## 1. Главный сервер (Fedora): пакеты и rootless Podman
 
 ```sh
-sudo dnf install -y podman podman-compose openssl curl python3 ansible-core git golang openssh-clients fuse-overlayfs
+sudo dnf install -y podman podman-compose openssl curl python3 ansible-core git openssh-clients fuse-overlayfs
 ```
 
-`golang` нужен для сборки host-бинарника `backend`, который запускают artifact-control и Grader; Compose-образ backend собирается внутри контейнера по `deploy/backend.Dockerfile`. C-зависимости invoker ставятся внутри контейнера CachyOS (раздел 3). Zig-бинарник скачивается на главный сервер и монтируется в контейнер:
-
-```sh
-if [ ! -x "$ZIG_DIR/zig" ]; then
-  mkdir -p "$HOME/opt"
-  curl -fL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz \
-    -o /tmp/zig-0.17.1.tar.xz
-  tar -C "$HOME/opt" -xf /tmp/zig-0.17.1.tar.xz
-fi
-"$ZIG_DIR/zig" version
-```
+Сборка бинарников `backend` и invoker выполняется вне главного сервера: в GitHub Actions или на машине разработчика (раздел 3). Главному серверу нужны только готовые бинарники, Compose-файлы и Ansible.
 
 ```sh
 sudo loginctl enable-linger admin
@@ -113,61 +101,85 @@ Invoker обращается к `127.0.0.1`, а SSH перенаправляет
 
 Юнит `podtest-tunnel.service` и порядок его запуска описаны в разделе 11. `After=podtest-tunnel.service` у invoker задаёт только порядок, но не готовность портов, поэтому invoker перезапускается при неудачном старте, а Ansible при deploy ждёт открытия портов. На одноузловом стенде, где invoker и app на одном хосте, туннель не нужен и будет конфликтовать с уже занятыми loopback-портами.
 
-## 3. Главный сервер: исходники и сборка
+## 3. Бинарники: сборка вне главного сервера
+
+Сборка бинарников `backend` и invoker не выполняется на главном сервере. Бинарники собираются в GitHub Actions или на машине разработчика, а на главный сервер копируются готовые файлы. На главном сервере нужен checkout Podtest для Compose-файлов, systemd-юнитов и Ansible:
 
 ```sh
 test -d ~/podtest || git clone <podtest-repo> ~/podtest
-test -d ~/podtestInvoker || git clone <invoker-repo> ~/podtestInvoker
-
-mkdir -p "$RELEASE_DIR"
-
 cd ~/podtest
 git fetch --all
 git checkout "$PODTEST_SHA"
-CGO_ENABLED=0 go test ./...
-CGO_ENABLED=0 go build -trimpath -o "$RELEASE_DIR/backend" ./cmd/backend
+mkdir -p "$RELEASE_DIR"
 ```
 
-Invoker собирается в CachyOS-контейнере. Внутри нужны libcurl, gRPC, protobuf-c и Lua 5.5; Zig монтируется с главного сервера:
+На машине разработчика задайте те же `PODTEST_SHA` и `INVOKER_SHA`, а также путь к главному серверу:
 
 ```sh
-cd ~/podtestInvoker
-git fetch --all
-git checkout "$INVOKER_SHA"
-
-mkdir -p "$HOME/.cache/zig"
-podman run --rm --security-opt label=disable \
-  -v "$PWD:/src" \
-  -v "$RELEASE_DIR:/out" \
-  -v "$ZIG_DIR:/opt/zig:ro" \
-  -v "$HOME/.cache/zig:/root/.cache/zig" \
-  -w /src \
-  "$CACHYOS_IMAGE" \
-  bash -euc '
-    grep -q "^DisableSandboxNetwork" /etc/pacman.conf || \
-      sed -i "/^\[options\]/a DisableSandboxNetwork" /etc/pacman.conf
-    pacman -Syu --noconfirm
-    pacman -S --needed --noconfirm git curl ca-certificates pkgconf grpc protobuf-c lua
-    /opt/zig/zig build -Doptimize=ReleaseSafe \
-      -Dartifact-control=true -Dstandard-worker=true -Dlua-runner=true \
-      --prefix /out
-    if [ -x /out/bin/podtest-lua-runner ]; then
-      ldd /out/bin/podtest-lua-runner | grep -oE "/[^ ]+" | paste -sd: > /out/lua-libraries.txt
-    fi
-  '
-
-install -m 0755 "$RELEASE_DIR/bin/podtest-invoker" "$RELEASE_DIR/"
-if [ -f "$RELEASE_DIR/bin/podtest-lua-runner" ]; then
-  install -m 0755 "$RELEASE_DIR/bin/podtest-lua-runner" "$RELEASE_DIR/"
-fi
-sha256sum "$RELEASE_DIR"/backend "$RELEASE_DIR"/podtest-invoker
-test ! -f "$RELEASE_DIR/podtest-lua-runner" || sha256sum "$RELEASE_DIR/podtest-lua-runner"
-test ! -f "$RELEASE_DIR/lua-libraries.txt" || cat "$RELEASE_DIR/lua-libraries.txt"
+APP=admin@app.example.org
+RELEASE_DIR_ON_APP=/home/admin/podtest-release
+PODTEST_SHA=REPLACE_WITH_PODTEST_SHA
+INVOKER_SHA=REPLACE_WITH_INVOKER_SHA
 ```
 
-`--security-opt label=disable` нужен на Fedora с SELinux, чтобы контейнер мог читать checkout и писать в `$RELEASE_DIR` без переразметки каталогов. `DisableSandboxNetwork` отключает сетевую изоляцию pacman, которая не работает внутри контейнера. Без Lua уберите `-Dlua-runner=true`; копирование runner и вывод `lua-libraries.txt` в примере уже условные и будут пропущены.
+### 3.1. Backend
 
-`lua-libraries.txt` содержит пути CachyOS (`/usr/lib/liblua.so.5.5`, `/usr/lib/libc.so.6`, `/usr/lib64/ld-linux-x86-64.so.2` и т. п.). Эти же пути должны быть в `PODTEST_LUA_LIBRARIES` на invoker. Если `pacman -Syu` на invoker обновил `grpc`, `protobuf-c` или `lua` и soname изменился, пересоберите invoker в контейнере и повторите deploy; проверка после deploy — через Ansible: `ldd ~/.local/bin/podtest-invoker` и `ldd ~/.local/bin/podtest-lua-runner`.
+Соберите `backend` локально или возьмите его из артефакта workflow `Release pair` в репозитории Podtest:
+
+```sh
+git clone <podtest-repo> ~/podtest-build
+cd ~/podtest-build
+git fetch --all
+git checkout "$PODTEST_SHA"
+CGO_ENABLED=0 go test ./...
+CGO_ENABLED=0 go build -trimpath -o ./backend ./cmd/backend
+scp ./backend "$APP:$RELEASE_DIR_ON_APP/backend"
+```
+
+### 3.2. Invoker
+
+Invoker должен быть собран на CachyOS/Arch-библиотеках (важен soname `liblua.so.5.5`). Готовые бинарники собирает workflow `Build release binaries` в репозитории `podtestInvoker`. Артефакт называется `podtest-invoker-$INVOKER_SHA` и содержит `podtest-invoker`, `podtest-lua-runner`, `lua-libraries.txt`, `build-info.txt` и `SHA256SUMS`.
+
+Скачать артефакт можно через `gh`:
+
+```sh
+gh run list --repo vssizoff/podtestInvoker --workflow build-release.yml --commit "$INVOKER_SHA"
+gh run download --repo vssizoff/podtestInvoker RUN_ID \
+  --name "podtest-invoker-$INVOKER_SHA" --dir ./invoker-release
+scp ./invoker-release/* "$APP:$RELEASE_DIR_ON_APP/"
+```
+
+Либо скачайте zip артефакта со страницы Actions и распакуйте его в `./invoker-release`. Для локальной сборки на машине разработчика с rootless Podman или Docker:
+
+```sh
+git clone <invoker-repo> ~/podtestInvoker-build
+cd ~/podtestInvoker-build
+git fetch --all
+git checkout "$INVOKER_SHA"
+deploy/build-release.sh "$PWD/dist"
+scp "$PWD/dist"/* "$APP:$RELEASE_DIR_ON_APP/"
+```
+
+На CachyOS/Arch с установленными libcurl, gRPC C, protobuf-c и Lua 5.5 можно собирать нативно:
+
+```sh
+PODTEST_BUILD_NATIVE=1 deploy/build-release.sh "$PWD/dist"
+```
+
+По умолчанию скрипт собирает `ReleaseSafe` с artifact-control, Standard worker и Lua runner. `PODTEST_BUILD_TESTS=1` включает `zig build test`, `PODTEST_LUA_RUNNER=0` отключает Lua runner. Полный список переменных описан в начале `deploy/build-release.sh`.
+
+На главном сервере проверьте артефакты:
+
+```sh
+cd "$RELEASE_DIR"
+sha256sum -c SHA256SUMS
+test "$(sed -n 's/^commit=//p' build-info.txt)" = "$INVOKER_SHA"
+sha256sum backend podtest-invoker
+test ! -f podtest-lua-runner || sha256sum podtest-lua-runner
+test ! -f lua-libraries.txt || cat lua-libraries.txt
+```
+
+`lua-libraries.txt` содержит пути CachyOS (`/usr/lib/liblua.so.5.5`, `/usr/lib/libc.so.6`, `/usr/lib64/ld-linux-x86-64.so.2` и т. п.). Эти же пути должны быть в `PODTEST_LUA_LIBRARIES` на invoker. Если обновление invoker изменило soname `grpc`, `protobuf-c` или `lua`, пересоберите артефакт тем же workflow или скриптом и повторите deploy; проверка после deploy — через Ansible: `ldd ~/.local/bin/podtest-invoker` и `ldd ~/.local/bin/podtest-lua-runner`.
 
 ## 4. Главный сервер: сертификаты
 
@@ -538,7 +550,7 @@ PODTEST_LUA_LIBRARIES=REPLACE_COLON_SEPARATED_ABSOLUTE_PATHS
 
 Пути `/home/admin/...` рассчитаны на домашний каталог `/home/admin`. Если у `admin` другой `$HOME`, поправьте `state_dir`, пути в `invoker.env` и пути в `site/`.
 
-`PODTEST_LUA_LIBRARIES` возьмите из `$RELEASE_DIR/lua-libraries.txt`, собранного в разделе 3. Проверить на самом invoker можно после первого deploy:
+`PODTEST_LUA_LIBRARIES` возьмите из `$RELEASE_DIR/lua-libraries.txt`, полученного в разделе 3. Проверить на самом invoker можно после первого deploy:
 
 ```sh
 ansible -i deploy/ansible/inventory.yml invokers_lua -m shell \
@@ -762,7 +774,7 @@ ansible -i deploy/ansible/inventory.yml invokers_lua -m shell \
 
 ## 13. Обновление
 
-1. Сохранить старый релиз и собрать новый:
+1. Сохранить старый релиз и получить новый:
 
 ```sh
 OLD_RELEASE_DIR="$RELEASE_DIR"
@@ -770,7 +782,7 @@ RELEASE_DIR="$HOME/podtest-release-$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$RELEASE_DIR"
 ```
 
-Далее выполнить раздел 3 с новыми `PODTEST_SHA` и `INVOKER_SHA`. При изменении конфигов обновить файлы в `deploy/ansible/site/<host>/<format>/`. Запомните `$OLD_RELEASE_DIR`: он понадобится для отката.
+Далее получить новые `backend` и бинарники invoker по разделу 3 для новых `PODTEST_SHA` и `INVOKER_SHA`. При изменении конфигов обновить файлы в `deploy/ansible/site/<host>/<format>/`. Запомните `$OLD_RELEASE_DIR`: он понадобится для отката.
 
 2. Обновить пакеты и runtime на invoker-серверах (раздел 9):
 
