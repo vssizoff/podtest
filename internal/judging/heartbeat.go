@@ -16,7 +16,7 @@ func (s *ArtifactControl) Heartbeat(ctx context.Context, req *pb.HeartbeatReques
 	if err := authenticate(ctx, req.GetInvokerId()); err != nil {
 		return nil, err
 	}
-	if req.ProtocolVersion != 1 || req.Capacity > 4096 || req.Load > req.Capacity || len(req.ExecutionFormats) > 3 || (req.Capacity > 0 && len(req.ExecutionFormats) == 0) {
+	if req.ProtocolVersion != 1 || req.Capacity > 4096 || req.Load > req.Capacity || len(req.ExecutionFormats) > 4 || (req.Capacity > 0 && len(req.ExecutionFormats) == 0) {
 		return nil, status.Error(codes.InvalidArgument, "invalid heartbeat")
 	}
 	for _, format := range req.ExecutionFormats {

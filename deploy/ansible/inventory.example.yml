@@ -16,6 +16,7 @@ all:
     podtest_invokers:
       hosts:
         app:
-          invoker_formats: [standard, lua]
+          invoker_formats: [standard]
+          invoker_enable_lua: true
           # Keys must be complete registry references pinned by digest.
           invoker_images: []

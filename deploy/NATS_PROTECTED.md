@@ -10,10 +10,10 @@ challenge, а не пароль в URL. В каждом клиенте зада�
 
 | Роль | Путь к seed | Права |
 | --- | --- | --- |
-| Одноразовый `backend queue-bootstrap` | `PODTEST_NATS_BOOTSTRAP_SEED` | Информация и создание одного stream и двух consumers; обновление списка subjects при переходе с Standard-only |
-| Backend `worker` | `PODTEST_NATS_PUBLISHER_SEED` | Два job subjects и inbox для PubAck, без операций управления |
-| `serve-standard` | `PODTEST_NATS_CONSUMER_SEED` | INFO, pull и ACK/NAK/TERM только своего durable, свой inbox |
-| `serve-lua` | `PODTEST_NATS_CONSUMER_SEED` | То же только для Lua, отдельный inbox и отдельный seed |
+| Одноразовый `backend queue-bootstrap` | `PODTEST_NATS_BOOTSTRAP_SEED` | Создаёт stream и общий durable, при обновлении удаляет пустой прежний durable Lua |
+| Backend `worker` | `PODTEST_NATS_PUBLISHER_SEED` | Публикует оба формата в `podtest.judging.jobs.v1` и получает PubAck через свой inbox |
+| `serve-standard` | `PODTEST_NATS_CONSUMER_SEED` | INFO, pull и ACK/NAK/TERM общего durable `podtest-standard`, свой inbox |
+| `serve-lua` | `PODTEST_NATS_CONSUMER_SEED` | Те же права на общий durable через отдельный inbox и seed |
 
 Замените `key_bootstrap`, `key_publisher`, `key_standard`, `key_lua` в `broker/users.conf`
 на публичные User NKeys, по одному назначению на ключ; приватные seeds храните
@@ -36,18 +36,22 @@ systemd-установке включите overlay в `PODTEST_COMPOSE_EXTRA_AR
 ## Переключение и откат
 
 1. На изолированном стенде проверьте принятую пару и CA. На площадке закройте
-   приём, остановите publisher и Invokers, сохраните backup JetStream и
-   конфигурации, запишите состояние stream и обоих durable (pending, ack pending,
-   delivered). Подготовьте конфиги и права до перезапуска.
+   приём. При переходе с двух очередей дождитесь обработки старой очереди Lua
+   прежними воркерами. Затем остановите publisher и Invokers, сохраните backup
+   JetStream и конфигурации, запишите состояние stream и durable (pending,
+   ack pending, delivered). Для старого Lua durable `pending` и `ack pending`
+   должны быть равны нулю. Подготовьте конфиги и права до перезапуска.
 2. Пересоздайте **только** контейнер брокера с overlay и тем же volume (`up -d
    --no-deps --force-recreate nats` с прежним project). Не используйте `down -v`.
    С доверенного хоста или через ограниченный туннель выполните одноразовый
    `backend queue-bootstrap` с bootstrap-ключом и новым TLS-адресом; SQL для этой
-   команды не нужен. Сравните состояние durable до и после. При несовместимой
-   конфигурации остановитесь, не удаляйте stream или durable.
+   команды не нужен. Сравните состояние общего durable до и после. Bootstrap
+   завершится с ошибкой, если в старой очереди остались сообщения Lua.
 3. Запустите publisher с overlay и воркеры с новыми CA и seed. Проверьте
    backlog, реальные задания Standard и Lua и подтверждения; затем откройте приём.
-4. При откате снова закройте приём и остановите участников очереди. Возвращайте
+4. При откате на версию с двумя очередями закройте приём и дождитесь обработки
+   всех заданий общей очереди и outbox до остановки участников. Восстановите ACL
+   прежнего релиза и запустите его `backend queue-bootstrap` перед publisher и Invokers. Возвращайте
    предыдущий комплект только в прежнюю изолированную топологию или за
    ограниченным защищённым туннелем, с тем же volume и durable. Не подменяйте
    текущие данные старым backup при обычном откате конфигурации.

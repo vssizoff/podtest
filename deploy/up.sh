@@ -11,6 +11,12 @@ fi
 
 compose() { podman-compose "$@"; }
 
+services=$(compose "$@" config --services)
+artifacts_service=
+if printf '%s\n' "$services" | grep -qx podtest-artifacts; then
+    artifacts_service=podtest-artifacts
+fi
+
 # podman-compose 1.6 maps depends_on to Podman's --requires, including
 # completed jobs. Start each stage explicitly so each job can exit normally.
 if [ "${PODTEST_SKIP_BUILD:-0}" = 1 ]; then
@@ -36,4 +42,4 @@ compose "$@" run --rm --no-deps openfga-migrate
 compose "$@" up -d --no-build --no-deps openfga
 compose "$@" run --rm --no-deps storage-init
 compose "$@" run --rm --no-deps openfga-model
-compose "$@" up -d --no-build --no-deps --force-recreate --wait --wait-timeout 60 backend-api backend-worker nginx
+compose "$@" up -d --no-build --no-deps --force-recreate --wait --wait-timeout 60 backend-api backend-worker nginx $artifacts_service

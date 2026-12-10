@@ -8,7 +8,7 @@ from pathlib import Path
 
 FILES = (
     "backend", "podtest-invoker", "podtest-lua-runner", "acceptance.jsonl",
-    "podtest-stack.service", "podtest-artifacts.service", "podtest-grader.service",
+    "podtest-stack.service", "podtest-grader.service",
     "podtest-execution@.service", "backend.oci.tar", "nginx.oci.tar",
 )
 IMAGES = ("backend", "nginx")

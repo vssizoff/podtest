@@ -85,7 +85,7 @@ print('lua fixture completed')
 	subs := Submissions{Pool: pool, Artifacts: store}
 	sub, err := subs.Submit(ctx, user, contest, cp, "posix_sh", []byte("printf hello\n"))
 	must(err)
-	_, js, _, queueEnv := executionQueue(t, ctx, os.Getenv("PODTEST_NATS_URL"), "lua")
+	_, js, _, queueEnv := executionQueue(t, ctx, os.Getenv("PODTEST_NATS_URL"), "standard")
 	must(dispatch(ctx, pool, js))
 	invoker := uuid.NewString()
 	_, _, tlsEnv := artifactClients(t, invoker, &ArtifactControl{Pool: pool, Store: store})
@@ -95,15 +95,74 @@ print('lua fixture completed')
 	data, err := json.Marshal(map[string]any{"invoker_id": invoker, "state_dir": state, "podman_socket": os.Getenv("PODTEST_PODMAN_SOCKET"), "libpod_api_version": os.Getenv("PODTEST_LIBPOD_API_VERSION")})
 	must(err)
 	must(os.WriteFile(config, data, 0600))
-	command := func() *exec.Cmd {
-		cmd := exec.CommandContext(ctx, binary, "work-lua-once", config)
+	commandWithMode := func(mode string) *exec.Cmd {
+		cmd := exec.CommandContext(ctx, binary, mode, config)
 		cmd.Env = append(os.Environ(), tlsEnv...)
 		cmd.Env = append(cmd.Env, queueEnv...)
+		if os.Getenv("PODTEST_STANDARD_JS_IMAGE_ID") == "" {
+			cmd.Env = append(cmd.Env, "PODTEST_STANDARD_JS_IMAGE_ID="+os.Getenv("PODTEST_STANDARD_SH_IMAGE_ID"))
+		}
 		return cmd
 	}
-	cmd := command()
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("Lua worker: %v\n%s", err, out)
+	command := func() *exec.Cmd { return commandWithMode("work-standard-once") }
+
+	standard, err := manager.Create(ctx, task, problem.RevisionInput{Format: "standard"})
+	must(err)
+	_, err = pool.Exec(ctx, `INSERT INTO problem_statements(revision_id,locale,source,rendered_html,renderer_version,digest) VALUES($1,'en','Echo','Echo','1',$2)`, standard.ID, fmt.Sprintf("%064x", 1))
+	must(err)
+	must(manager.SetLanguage(ctx, task, standard.ID, "posix_sh"))
+	archive.Reset()
+	zipper = zip.NewWriter(&archive)
+	for name, contents := range map[string]string{
+		"standard.json": `{"version":1,"language":"posix_sh","build":"package_source","checker":"exact_bytes","limits":{"wall_ms":20000,"output_bytes":4096},"groups":[{"id":"main","scoring":"sum"}],"tests":[{"id":"echo","group":"main","input":"tests/input","answer":"tests/answer","points_milli":1000}]}`,
+		"tests/input":   "hello\n", "tests/answer": "hello\n",
+	} {
+		file, err := zipper.Create(name)
+		must(err)
+		_, err = file.Write([]byte(contents))
+		must(err)
+	}
+	must(zipper.Close())
+	must(manager.SetPackage(ctx, user, task, standard.ID, archive.Bytes()))
+	must(manager.Validate(ctx, task, standard.ID))
+	must(manager.Publish(ctx, user, task, standard.ID))
+	var standardContest string
+	must(pool.QueryRow(ctx, `WITH c AS (INSERT INTO contests(title,created_by,status) VALUES('Shared queue Standard',$1,'open') RETURNING id),
+		part AS (INSERT INTO contest_participants(contest_id,user_id) SELECT id,$1 FROM c),
+		settings AS (INSERT INTO contest_settings(contest_id) SELECT id FROM c)
+		SELECT id FROM c`, user).Scan(&standardContest))
+	standardCP, err := manager.Attach(ctx, user, standardContest, problem.AttachInput{ProblemID: task, RevisionID: standard.ID, MaxScore: "1", VerdictVisibility: "tests"})
+	must(err)
+	standardSub, err := subs.Submit(ctx, user, standardContest, standardCP, "posix_sh", []byte("exec cat\n"))
+	must(err)
+	must(dispatch(ctx, pool, js))
+	cmd := commandWithMode("serve-standard")
+	var mixedLog bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &mixedLog, &mixedLog
+	must(cmd.Start())
+	mixedDone := make(chan error, 1)
+	go func() { mixedDone <- cmd.Wait() }()
+	defer func() { _ = cmd.Process.Kill() }()
+	mixedTicker := time.NewTicker(100 * time.Millisecond)
+	defer mixedTicker.Stop()
+	for {
+		var accepted int
+		must(pool.QueryRow(ctx, `SELECT count(*) FROM judging_attempts WHERE submission_id IN ($1,$2) AND invoker_id=$3 AND status='finished' AND verdict='accepted'`, sub.ID, standardSub.ID, invoker).Scan(&accepted))
+		if accepted == 2 {
+			break
+		}
+		select {
+		case err := <-mixedDone:
+			t.Fatalf("shared worker exited: %v\n%s", err, &mixedLog)
+		case <-ctx.Done():
+			<-mixedDone
+			t.Fatalf("shared worker did not finish both formats: %v\n%s", ctx.Err(), &mixedLog)
+		case <-mixedTicker.C:
+		}
+	}
+	must(cmd.Process.Signal(os.Interrupt))
+	if err := <-mixedDone; err != nil {
+		t.Fatalf("shared worker shutdown: %v\n%s", err, &mixedLog)
 	}
 	items, err := subs.Attempts(ctx, sub.ID, "manager")
 	must(err)

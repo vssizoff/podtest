@@ -29,20 +29,23 @@ podman-compose --env-file deploy/dev.env -f compose.yaml -f compose.dev.yaml dow
 
 ## Dev-стенд с Invoker
 
-Overlay `compose.dev-invoker.yaml` включает очередь Standard и открывает PostgreSQL, NATS и HTTPS MinIO только на loopback хоста. Не запускайте одновременно обычный dev-стенд на том же порту `8088`.
+Overlay `compose.dev-invoker.yaml` включает очередь проверки и сервис `podtest-artifacts`. PostgreSQL, NATS, mTLS artifact-control и HTTPS MinIO доступны на loopback хоста. Не запускайте одновременно обычный dev-стенд на том же порту `8088`.
 
 ```sh
 export PODTEST_DEV_DIR="$HOME/.config/podtest-dev"
 systemctl --user start podman.socket
 bash deploy/dev-invoker-config.sh
+if [ "$(systemctl --user show -p LoadState --value podtest-dev-artifacts.service)" = loaded ]; then
+  systemctl --user disable --now podtest-dev-artifacts.service
+fi
 sh deploy/up.sh --dev -p podtest-dev -f compose.dev-invoker.yaml
 ```
 
 После обновления Podman при ошибке `LibpodVersionMismatch` снова запустите `bash deploy/dev-invoker-config.sh` и выполните `systemctl --user restart podtest-dev-invoker.service`. Скрипт сверяет `libpod_api_version` с сервером по сокету из `invoker.json` и при необходимости обновляет это поле.
 
-На новом хосте установите `backend` и ReleaseSafe `podtest-invoker` в `$PODTEST_DEV_DIR/bin`. Invoker собирается с `-Dartifact-control=true -Dstandard-worker=true`; детали сборки и параметры `serve-standard` описаны в `docs/deployment.md` репозитория Invoker. Настройте два пользовательских unit: `podtest-dev-artifacts` запускает `backend invoker-artifacts`, а зависимый `podtest-dev-invoker` запускает `podtest-invoker serve-standard "$PODTEST_DEV_DIR/invoker.json"`. На текущем стенде оба unit установлены, а их `artifacts.env` и `invoker.env` находятся в `$PODTEST_DEV_DIR`.
+На новом хосте установите ReleaseSafe `podtest-invoker` в `$PODTEST_DEV_DIR/bin`. Invoker собирается с `-Dartifact-control=true -Dstandard-worker=true`. Детали сборки и параметры `serve-standard` описаны в `docs/deployment.md` репозитория Invoker. Пользовательский unit `podtest-dev-invoker` запускает `podtest-invoker serve-standard "$PODTEST_DEV_DIR/invoker.json"` с `invoker.env` из этого же каталога. При обновлении существующего dev unit уберите зависимость от `podtest-dev-artifacts.service` и выполните `systemctl --user daemon-reload`.
 
-Backend использует настройки PostgreSQL и S3 из `deploy/dev.env` с адресами `127.0.0.1:15432` и `https://127.0.0.1:19000`. Для artifact control задайте `INVOKER_ARTIFACTS_ADDR=127.0.0.1:17443`, `INVOKER_TLS_CERT` и `INVOKER_TLS_KEY` из `backend.crt` и `backend.key`, `INVOKER_CLIENT_CA` и `SSL_CERT_FILE` из `ca.crt`. Invoker использует тот же адрес control, `invoker.crt` и `invoker.key` для mTLS, `ca.crt` для control и MinIO, `nats://127.0.0.1:14222` и зафиксированные локальные ID образов для Shell и JavaScript.
+Compose запускает `podtest-artifacts` с настройками БД и S3 из `deploy/dev.env` и сертификатами из `$PODTEST_DEV_DIR`. Invoker использует `127.0.0.1:17443` для control, `https://127.0.0.1:19000` для MinIO, `invoker.crt` и `invoker.key` для mTLS, `ca.crt` для control и MinIO, `nats://127.0.0.1:14222` и зафиксированные локальные ID образов для Shell и JavaScript.
 
 ```sh
 curl -fsS http://localhost:8088/api/v1/health/ready
@@ -64,7 +67,7 @@ python3 deploy/smoke-authoring.py --polygon-graphs "$HOME/Downloads/gen-graph-3\
 Для остановки с сохранением данных:
 
 ```sh
-systemctl --user stop podtest-dev-invoker.service podtest-dev-artifacts.service
+systemctl --user stop podtest-dev-invoker.service
 podman-compose -p podtest-dev --env-file deploy/dev.env -f compose.yaml -f compose.dev.yaml -f compose.dev-invoker.yaml down
 ```
 
@@ -92,7 +95,7 @@ podman-compose -p podtest-dev --env-file deploy/dev.env -f compose.yaml -f compo
 
 - Собственные языки можно описать в файлах ZIP: [формат пакета `scripted_lua`](docs/scripted-lua.md) и [пример HTTP Ping на FastAPI](examples/http-ping-fastapi/README.md).
 - Lua-допуск включается при публикации с `JUDGING_ENABLE_LUA=true`. Для собственных языков обновите Backend и Lua Invokers, затем включите `JUDGING_ENABLE_LUA_IMAGES=true`. Автор может указать локальный ID или образ из настроенного registry по digest, аргументы запуска и необязательный Containerfile с `FROM` и `COPY`. Скрипт вызывает `container_open('solution/source')`; Invoker запускает команду выбранного языка и монтирует исходник только для чтения по пути `/podtest-source`. Старые задачи с `posix_sh` сохраняют прежнее поведение. Настройки описаны в [инструкции развёртывания](deploy/DEPLOYMENT.md#23-invoker-и-grader).
-- Lua Invoker собирается с `-Dartifact-control=true -Dstandard-worker=true -Dlua-runner=true` и запускается как `serve-lua`; нужны Bubblewrap, `PODTEST_LUA_RUNNER`, `PODTEST_LUA_LIBRARIES` (разделённые двоеточием абсолютные пути зависимостей runner) и `PODTEST_STANDARD_SH_IMAGE_ID`. Standard и Lua используют разные durable consumers и отдельные каталоги состояния Invoker.
+- Для Standard и Lua используется общий durable `podtest-standard` на `podtest.judging.jobs.v1`. Чтобы один `serve-standard` исполнял оба формата, соберите Invoker с `-Dartifact-control=true -Dstandard-worker=true -Dlua-runner=true`, установите Bubblewrap и задайте `PODTEST_LUA_RUNNER` и `PODTEST_LUA_LIBRARIES` (разделённые двоеточием абсолютные пути зависимостей runner). Для `serve-standard` также нужны ID образов SH и JS.
 - Grader запускается отдельно от Compose: используйте `deploy/podtest-grader.service` как пользовательский systemd unit на узле с rootless Podman. Установите Backend в `~/.local/bin/backend`, а в `~/.config/podtest/grader.env` (права `0600`) задайте `DATABASE_URL`, `S3_URL`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, при необходимости `SSL_CERT_FILE`, и `GRADER_IMAGE_ID` — ID локально установленного доверенного Python-образа. Запускайте после миграций. Подключайте worker к PostgreSQL и MinIO по приватному маршруту; не публикуйте эти порты в интернет. Сервис не требует проброса сокета Podman в Backend.
 - Включите **Grader trigger** при создании черновика. Добавьте `grader.py` в корень ZIP либо через **Edit package files**. При публикации скрипт сохраняется отдельно от пакета Invoker и привязывается к ревизии. Функция `grade(snapshot)` получает `run`, `participants` и `inputs` (ID посылки, попытки и участника, язык, итоговый вердикт и базовый балл). Она возвращает `{"scores": [{"participant_id": "…", "contest_problem_id": "…", "score": "0.75"}], "log": "…"}`; для каждого участника снимка нужно явно вернуть один балл. Исходники и тестовые ресурсы в снимок не входят. Python получает данные через stdin, без сети, capability-токена и учётных данных.
 - Без `grader.py` используется встроенный максимум базовых баллов (ноль при отсутствии оценённой попытки); это не согласованная продуктовая политика. Автоматический запуск создаёт только preview. Менеджер может проверить его и опубликовать оценки отдельно. Таймаут аренды помечает запуск failed. На dev-стенде с запущенным worker этот сценарий проверяет `python3 deploy/smoke-grader.py`.

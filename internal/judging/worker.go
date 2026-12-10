@@ -15,10 +15,11 @@ import (
 )
 
 const (
-	Subject     = "podtest.judging.jobs.v1"
-	luaSubject  = "podtest.judging.lua.v1"
-	jobStream   = "PODTEST_JUDGING"
-	jobConsumer = "podtest-standard"
+	Subject           = "podtest.judging.jobs.v1"
+	legacyLuaSubject  = "podtest.judging.lua.v1"
+	legacyLuaConsumer = "podtest-scripted-lua"
+	jobStream         = "PODTEST_JUDGING"
+	jobConsumer       = "podtest-standard"
 )
 
 func RunWorker(ctx context.Context, pool *pgxpool.Pool, url string) error {
@@ -73,9 +74,9 @@ func RunWorker(ctx context.Context, pool *pgxpool.Pool, url string) error {
 }
 
 func provisionStandardQueue(ctx context.Context, js nats.JetStreamContext) error {
-	stream, err := js.StreamInfo(jobStream, nats.Context(ctx))
+	stream, err := js.StreamInfo(jobStream, &nats.StreamInfoRequest{SubjectsFilter: legacyLuaSubject}, nats.Context(ctx))
 	if errors.Is(err, nats.ErrStreamNotFound) {
-		stream, err = js.AddStream(&nats.StreamConfig{Name: jobStream, Subjects: []string{Subject, luaSubject}, Retention: nats.WorkQueuePolicy, Storage: nats.FileStorage, Duplicates: 10 * time.Minute, Discard: nats.DiscardNew}, nats.Context(ctx))
+		stream, err = js.AddStream(&nats.StreamConfig{Name: jobStream, Subjects: []string{Subject}, Retention: nats.WorkQueuePolicy, Storage: nats.FileStorage, Duplicates: 10 * time.Minute, Discard: nats.DiscardNew}, nats.Context(ctx))
 	}
 	if err != nil {
 		return err
@@ -84,18 +85,30 @@ func provisionStandardQueue(ctx context.Context, js nats.JetStreamContext) error
 		return errors.New("incompatible judging stream configuration")
 	}
 	subjects := stream.Config.Subjects
-	if len(subjects) == 1 && subjects[0] == Subject {
-		stream.Config.Subjects = []string{Subject, luaSubject}
+	if len(subjects) == 2 && ((subjects[0] == Subject && subjects[1] == legacyLuaSubject) || (subjects[1] == Subject && subjects[0] == legacyLuaSubject)) {
+		if stream.State.Subjects[legacyLuaSubject] != 0 {
+			return errors.New("legacy Lua queue contains messages; drain it before upgrading")
+		}
+		legacy, err := js.ConsumerInfo(jobStream, legacyLuaConsumer, nats.Context(ctx))
+		if err != nil && !errors.Is(err, nats.ErrConsumerNotFound) {
+			return err
+		}
+		if legacy != nil {
+			if legacy.Config.FilterSubject != legacyLuaSubject || len(legacy.Config.FilterSubjects) != 0 || legacy.NumPending != 0 || legacy.NumAckPending != 0 {
+				return errors.New("legacy Lua consumer is incompatible or has pending deliveries")
+			}
+			if err := js.DeleteConsumer(jobStream, legacyLuaConsumer, nats.Context(ctx)); err != nil && !errors.Is(err, nats.ErrConsumerNotFound) {
+				return err
+			}
+		}
+		stream.Config.Subjects = []string{Subject}
 		if _, err = js.UpdateStream(&stream.Config, nats.Context(ctx)); err != nil {
 			return err
 		}
-	} else if len(subjects) != 2 || !((subjects[0] == Subject && subjects[1] == luaSubject) || (subjects[1] == Subject && subjects[0] == luaSubject)) {
+	} else if len(subjects) != 1 || subjects[0] != Subject {
 		return errors.New("incompatible judging stream subjects")
 	}
-	if err = provisionConsumer(ctx, js, jobConsumer, Subject); err != nil {
-		return err
-	}
-	return provisionConsumer(ctx, js, "podtest-scripted-lua", luaSubject)
+	return provisionConsumer(ctx, js, jobConsumer, Subject)
 }
 
 func provisionConsumer(ctx context.Context, js nats.JetStreamContext, name, subject string) error {

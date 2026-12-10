@@ -25,6 +25,7 @@ import (
 
 type Store struct {
 	client *minio.Client
+	signer *minio.Client
 	bucket string
 	pool   *pgxpool.Pool
 }
@@ -55,7 +56,18 @@ func New(pool *pgxpool.Pool) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{client, bucket, pool}, nil
+	signer := client
+	if origin := os.Getenv("S3_PRESIGN_URL"); origin != "" {
+		endpoint, err := url.Parse(origin)
+		if err != nil || endpoint.Hostname() == "" || endpoint.Scheme != "https" || endpoint.User != nil || endpoint.Path != "" || endpoint.ForceQuery || endpoint.RawQuery != "" || endpoint.Fragment != "" {
+			return nil, errors.New("S3_PRESIGN_URL must be an HTTPS origin")
+		}
+		signer, err = minio.New(endpoint.Host, &minio.Options{Creds: credentials.NewStaticV4(access, secret, ""), Secure: true, Region: "us-east-1", BucketLookup: minio.BucketLookupPath})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &Store{client: client, signer: signer, bucket: bucket, pool: pool}, nil
 }
 func (s *Store) Init(ctx context.Context) error {
 	exists, err := s.client.BucketExists(ctx, s.bucket)
@@ -86,7 +98,7 @@ func (s *Store) PresignUpload(ctx context.Context, objectKey string, expires tim
 		"X-Amz-Checksum-Sha256": {base64.StdEncoding.EncodeToString(raw)},
 		"Content-Length":        {strconv.FormatInt(size, 10)},
 	}
-	url, err := s.client.PresignHeader(ctx, http.MethodPut, s.bucket, objectKey, expires, nil, header)
+	url, err := s.signer.PresignHeader(ctx, http.MethodPut, s.bucket, objectKey, expires, nil, header)
 	if err != nil {
 		return "", err
 	}
@@ -94,7 +106,7 @@ func (s *Store) PresignUpload(ctx context.Context, objectKey string, expires tim
 }
 
 func (s *Store) PresignDownload(ctx context.Context, objectKey string, expires time.Duration) (string, error) {
-	u, err := s.client.PresignedGetObject(ctx, s.bucket, objectKey, expires, nil)
+	u, err := s.signer.PresignedGetObject(ctx, s.bucket, objectKey, expires, nil)
 	if err != nil {
 		return "", err
 	}

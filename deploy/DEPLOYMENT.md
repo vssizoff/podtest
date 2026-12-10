@@ -7,7 +7,7 @@
 | Где | Что запускается | Сеть |
 |---|---|---|
 | Узел приложения | Compose: Vue/Nginx, Backend API, Backend worker, PostgreSQL, OpenFGA, JetStream, MinIO | Публичный HTTPS → внешний TLS-прокси → `127.0.0.1:8088`. Из контейнеров API доступно PostgreSQL, OpenFGA, NATS и MinIO по именам сервисов. |
-| Узел приложения | `backend invoker-artifacts` | mTLS `127.0.0.1:17443` по умолчанию; PostgreSQL `127.0.0.1:15432` и HTTPS MinIO `127.0.0.1:19000`. |
+| Узел приложения | Compose `podtest-artifacts` | mTLS `127.0.0.1:17443`, PostgreSQL и HTTPS MinIO во внутренней сети Compose. |
 | Узлы исполнения | `serve-standard` и/или `serve-lua`, rootless Podman | NATS `127.0.0.1:14222`, mTLS control и HTTPS MinIO в одноузловом варианте. На отдельных узлах — только по приватному маршруту (см. ниже). Доступ к БД или ключам S3 не нужен. |
 | Опционально, здесь на узле приложения | `backend grader-worker`, rootless Podman | Нужны PostgreSQL и HTTPS MinIO. Контейнер, исполняющий `grader.py`, не получает сетевого доступа, паролей БД или ключей S3. |
 
@@ -27,7 +27,7 @@ podman version --format '{{.Server.APIVersion}}'
 
 ### Раздельные узлы
 
-Оставьте `15432`, `14222`, `19000`, `17443` на loopback. Предоставьте узлам исполнения приватный доступ только к NATS, control и S3 (например, через управляемые SSH local forwards с автоматическим переподключением и проверкой ключа узла). При туннеле с сохранением локальных портов используйте те же loopback-адреса и сертификаты из примера ниже. NATS текущего Compose не настроен на TLS/аутентификацию: не выставляйте его на публичную сеть и не используйте открытый межузловой TCP. Не открывайте PostgreSQL для Invoker. Если вместо туннелей используете приватные DNS/адреса и другой overlay, ограничьте ingress узлами исполнения; SAN сертификатов и `PODTEST_ARTIFACT_ORIGIN` должны соответствовать **реальным** адресам, а TLS и авторизацию NATS придётся настраивать отдельно и проверять с используемой сборкой клиента. `S3_URL` artifact-control и `PODTEST_ARTIFACT_ORIGIN` должны совпадать по схеме, хосту и порту: control подписывает URL именно для этого origin. Не заменяйте hostname в уже подписанной ссылке.
+Оставьте `15432`, `14222`, `19000`, `17443` на loopback. Предоставьте узлам исполнения приватный доступ только к NATS, control и S3 (например, через управляемые SSH local forwards с автоматическим переподключением и проверкой ключа узла). При туннеле с сохранением локальных портов используйте те же loopback-адреса и сертификаты из примера ниже. NATS текущего Compose не настроен на TLS/аутентификацию: не выставляйте его на публичную сеть и не используйте открытый межузловой TCP. Не открывайте PostgreSQL для Invoker. Если вместо туннелей используете приватные DNS/адреса и другой overlay, ограничьте ingress узлами исполнения; SAN сертификатов и `PODTEST_ARTIFACT_ORIGIN` должны соответствовать **реальным** адресам, а TLS и авторизацию NATS придётся настраивать отдельно и проверять с используемой сборкой клиента. `S3_PRESIGN_URL` artifact-control и `PODTEST_ARTIFACT_ORIGIN` должны совпадать по схеме, хосту и порту. Не заменяйте hostname в уже подписанной ссылке.
 
 Пример проверки маршрута с execution-узла. `judge-forward` — отдельная SSH-учётная запись на узле приложения, ограниченная локальным TCP forwarding только на три указанных назначения, без shell-доступа; заранее установите доверенный ключ хоста в `known_hosts`:
 
@@ -96,7 +96,6 @@ server {
 ```text
 ~/.config/podtest/
   stack.env                 # только приложение: Compose
-  artifacts.env             # только приложение: host artifact-control
   ca.crt                    # доверенный bundle для HTTPS MinIO внутри Compose
   backend.crt, backend.key  # mTLS сервер artifact-control; ключ только здесь
   minio/public.crt, minio/private.key
@@ -156,20 +155,7 @@ JUDGING_ENABLE_LUA=true
 
 Для встроенного PostgreSQL пароль можно сгенерировать через `openssl rand -hex 32`; пароль в URL должен быть URL-encoded. `sslmode=disable` здесь только для внутренней сети Compose/loopback, не для внешней БД. `POSTGRES_PASSWORD` применяется при первичной инициализации тома; смена файла не меняет пароль существующей роли PostgreSQL. Не меняйте `FGA_STORE_ID`, `FGA_MODEL_ID`, DSN или имя бакета у существующего стенда без миграции данных. OpenFGA по умолчанию использует SQLite и сохраняет идентификаторы модели в томе `fga-config`.
 
-`artifacts.env` (systemd: абсолютные пути, без `~`, `$HOME` или shell-подстановок):
-
-```dotenv
-DATABASE_URL=postgres://podtest:REPLACE_URL_ENCODED@127.0.0.1:15432/podtest?sslmode=disable
-S3_URL=https://127.0.0.1:19000
-S3_BUCKET=podtest
-S3_ACCESS_KEY=REPLACE
-S3_SECRET_KEY=REPLACE
-SSL_CERT_FILE=/home/podtest/.config/podtest/ca.crt
-INVOKER_ARTIFACTS_ADDR=127.0.0.1:17443
-INVOKER_TLS_CERT=/home/podtest/.config/podtest/backend.crt
-INVOKER_TLS_KEY=/home/podtest/.config/podtest/backend.key
-INVOKER_CLIENT_CA=/home/podtest/.config/podtest/ca.crt
-```
+`podtest-artifacts` использует настройки БД и бакета из `stack.env`. Compose монтирует `ca.crt`, `backend.crt` и `backend.key` только для чтения. `S3_URL` задаёт внутренний адрес HTTPS MinIO. `S3_PRESIGN_URL` задаёт origin подписанных ссылок для Invoker. В этом overlay он равен `https://127.0.0.1:19000` и совпадает с `PODTEST_ARTIFACT_ORIGIN`.
 
 ### 2.3. Invoker и Grader
 
@@ -194,7 +180,7 @@ INVOKER_CLIENT_CA=/home/podtest/.config/podtest/ca.crt
 }
 ```
 
-Пустой `podman_socket` использует `$XDG_RUNTIME_DIR/podman/podman.sock`. Standard и Lua в текущей сборке по одному слоту на процесс; увеличение `max_active_runs` не превращает один worker в параллельный. Для масштабирования добавляйте узлы/экземпляры с отдельным состоянием и идентичностью. При нескольких экземплярах **одного** формата на одном узле нужны дополнительные unit и конфиги; поставляемый шаблон задаёт один экземпляр каждого формата на пользователя.
+Пустой `podman_socket` использует `$XDG_RUNTIME_DIR/podman/podman.sock`. Standard и Lua читаются через общий durable `podtest-standard` с subject `podtest.judging.jobs.v1`. Один процесс выполняет по одному заданию за раз независимо от `max_active_runs`. Для параллельной работы добавляйте экземпляры с отдельным состоянием и идентичностью.
 
 `standard/invoker.env`:
 
@@ -210,7 +196,7 @@ PODTEST_STANDARD_SH_IMAGE_ID=REPLACE
 PODTEST_STANDARD_JS_IMAGE_ID=REPLACE
 ```
 
-При необходимости дополните `PODTEST_TESTLIB_IMAGE_ID`, `PODTEST_STANDARD_CPP23_IMAGE_ID`, `PODTEST_STANDARD_PYTHON314_IMAGE_ID`. В `lua/invoker.env` замените пути на `lua/`, включите Shell и добавьте:
+При необходимости дополните `PODTEST_TESTLIB_IMAGE_ID`, `PODTEST_STANDARD_CPP23_IMAGE_ID`, `PODTEST_STANDARD_PYTHON314_IMAGE_ID`. Для обоих форматов добавьте в `standard/invoker.env`:
 
 ```dotenv
 PODTEST_LUA_RUNNER=/home/podtest/.local/bin/podtest-lua-runner
@@ -227,7 +213,7 @@ ldd "$HOME/.local/bin/podtest-lua-runner" |
 
 Если `ldd` сообщает `not found`, сначала установите совместимые библиотеки. Не монтируйте в Lua sandbox целые каталоги вместо списка требуемых файлов.
 
-Для `grader.env` перенесите из `artifacts.env` только `DATABASE_URL`, `S3_URL`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `SSL_CERT_FILE` и добавьте `GRADER_IMAGE_ID=…`. Grader не нужен для обычной проверки посылок. Автоматический запуск Grader рассчитывает preview; изменение публичного scoreboard требует явной публикации менеджером.
+Для `grader.env` задайте `DATABASE_URL` с `127.0.0.1:15432`, `S3_URL=https://127.0.0.1:19000`, настройки бакета `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY` из `stack.env`, абсолютный путь к `ca.crt` в `SSL_CERT_FILE` и `GRADER_IMAGE_ID=…`. Автоматический запуск Grader рассчитывает preview; изменение публичного scoreboard требует явной публикации менеджером.
 
 ## 3. Подготовка перед запуском
 
@@ -244,8 +230,7 @@ cd "$HOME/podtest"
 umask 077
 install -d -m 0700 "$HOME/.local/bin" "$HOME/.config/systemd/user"
 install -m 0755 "$RELEASE_DIR/backend" "$HOME/.local/bin/backend"
-install -m 0644 deploy/podtest-stack.service deploy/podtest-artifacts.service \
-  deploy/podtest-grader.service "$HOME/.config/systemd/user/"
+install -m 0644 deploy/podtest-stack.service deploy/podtest-grader.service "$HOME/.config/systemd/user/"
 export PODTEST_DEV_DIR="$HOME/.config/podtest"
 podman-compose --env-file "$PODTEST_DEV_DIR/stack.env" -p podtest \
   -f compose.yaml -f compose.dev-invoker.yaml build backend-api nginx
@@ -253,26 +238,24 @@ systemctl --user daemon-reload
 systemctl --user enable --now podtest-stack.service
 curl -fsS http://127.0.0.1:8088/api/v1/health/ready
 curl --cacert "$PODTEST_DEV_DIR/ca.crt" -fsS https://127.0.0.1:19000/minio/health/ready
-systemctl --user enable --now podtest-artifacts.service
 # Только если настроен Grader:
 # systemctl --user enable --now podman.socket podtest-grader.service
 ```
 
-`podtest-stack.service` вызывает `deploy/up.sh`: ждёт БД, применяет миграции Podtest и OpenFGA, настраивает бакет и модель доступа, пересоздаёт API, worker и Nginx. Для разового запуска без unit используйте ту же команду из его `ExecStart` (с `PODTEST_DEV_DIR` из примера, абсолютным путём к env-файлу и `PODTEST_SKIP_BUILD=1`); не управляйте одним проектом одновременно обоими способами.
+`podtest-stack.service` вызывает `deploy/up.sh`: ждёт БД, применяет миграции Podtest и OpenFGA, настраивает бакет и модель доступа, пересоздаёт API, worker, Nginx и `podtest-artifacts`. Для разового запуска без unit используйте ту же команду из его `ExecStart` (с `PODTEST_DEV_DIR` из примера, абсолютным путём к env-файлу и `PODTEST_SKIP_BUILD=1`); не управляйте одним проектом одновременно обоими способами.
 
-На каждом execution-узле установите шаблон из того же релиза, программы и конфиг. Пример для обоих форматов; на узле только Standard не ставьте Lua runner, не создавайте Lua state и не включайте Lua unit:
+На каждом execution-узле установите шаблон из того же релиза, программы и конфиг. Пример для обоих форматов. На узле только Standard достаточно `podtest-invoker` и конфига без переменных Lua:
 
 ```sh
 umask 077
 install -d -m 0700 "$HOME/.local/bin" "$HOME/.config/systemd/user" \
-  "$HOME/.config/podtest/standard/state" "$HOME/.config/podtest/lua/state"
+  "$HOME/.config/podtest/standard/state"
 install -m 0755 "$RELEASE_DIR/podtest-invoker" "$RELEASE_DIR/podtest-lua-runner" "$HOME/.local/bin/"
 install -m 0644 ./deploy/podtest-execution@.service "$HOME/.config/systemd/user/"
 systemctl --user daemon-reload
 systemctl --user enable --now podman.socket
 "$HOME/.local/bin/podtest-invoker" check "$HOME/.config/podtest/standard/invoker.json"
-"$HOME/.local/bin/podtest-invoker" check "$HOME/.config/podtest/lua/invoker.json"
-systemctl --user enable --now podtest-execution@standard.service podtest-execution@lua.service
+systemctl --user enable --now podtest-execution@standard.service
 ```
 
 `check` занимает тот же lock, что и worker: запускайте только для остановленного экземпляра. Он проверяет хост и Podman, а не выполнение задания; его успешное завершение не заменяет smoke. Диагностическая команда `serve-diagnostics` очередь не читает. Начальная строка `container_sweep … execution_ready:false` сама по себе не признак отказа `serve-standard`/`serve-lua`: смотрите heartbeat и результат посылки.
@@ -293,9 +276,9 @@ mkdir -p deploy/ansible/site
 cp deploy/ansible/inventory.example.yml deploy/ansible/site/inventory.yml
 ```
 
-В inventory заполните SSH-узлы, URL репозитория, оба полных SHA и `release_dir` на controller. Для одного хоста одна запись `app` входит в обе группы. Для разнесения оставьте `app` в `podtest_stack`, добавьте worker-узлы в `podtest_invokers` и задайте им `invoker_formats: [standard]`, `[lua]` или оба. В `invoker_images` перечислите используемые образы по digest из манифеста. При `podtest_grader: true` заранее загрузите его образ на узел стека. Проверяйте контейнерные ID **на целевых узлах**, а не в чужом Podman storage.
+В inventory заполните SSH-узлы, URL репозитория, оба полных SHA и `release_dir` на controller. Для одного хоста одна запись `app` входит в обе группы. Для разнесения оставьте `app` в `podtest_stack`, добавьте worker-узлы в `podtest_invokers` и задайте `invoker_formats: [standard]`. Для работы с обоими форматами также задайте `invoker_enable_lua: true` и добавьте параметры Lua в `standard/invoker.env`. В `invoker_images` перечислите используемые образы по digest из манифеста. При `podtest_grader: true` заранее загрузите его образ на узел стека. Проверяйте контейнерные ID на целевых узлах.
 
-В `deploy/ansible/site/<inventory_hostname>/` положите файлы в структуре раздела 2.2 без каталогов `state/`; для приложения — `stack.env`, `artifacts.env`, `ca.crt`, `backend.crt`, `backend.key`, `minio/`, при необходимости `grader.env`; для workers — только каталоги форматов. Используйте Ansible Vault для секретных исходных файлов (`ansible-vault encrypt …` и `--ask-vault-pass` при запуске); на узле systemd/Compose читают уже расшифрованные файлы с правами `0600`. `site/` игнорируется Git, но это не замена Vault, ограничению доступа и резервному копированию. Не выводите env, секреты или diff конфигов в CI-лог.
+В `deploy/ansible/site/<inventory_hostname>/` положите файлы в структуре раздела 2.2 без каталогов `state/`; для приложения — `stack.env`, `ca.crt`, `backend.crt`, `backend.key`, `minio/`, при необходимости `grader.env`; для workers — только каталоги форматов. Используйте Ansible Vault для секретных исходных файлов (`ansible-vault encrypt …` и `--ask-vault-pass` при запуске); на узле systemd/Compose читают уже расшифрованные файлы с правами `0600`. `site/` игнорируется Git, но это не замена Vault, ограничению доступа и резервному копированию. Не выводите env, секреты или diff конфигов в CI-лог.
 
 ```sh
 INV=deploy/ansible/site/inventory.yml
@@ -347,7 +330,10 @@ ORDER BY g.finished_at;
    # На execution-узлах: перечислите только реально установленные экземпляры.
    systemctl --user stop podtest-execution@standard.service podtest-execution@lua.service
    # На узле приложения: сначала host-процессы, затем Compose.
-   systemctl --user stop podtest-grader.service podtest-artifacts.service
+   systemctl --user stop podtest-grader.service
+   if [ "$(systemctl --user show -p LoadState --value podtest-artifacts.service)" = loaded ]; then
+     systemctl --user disable --now podtest-artifacts.service
+   fi
    systemctl --user stop podtest-stack.service
    ```
 
@@ -394,7 +380,7 @@ sh deploy/up.sh --dev -p podtest -f compose.dev-invoker.yaml
 curl -fsS http://localhost:8088/api/v1/health/ready
 ```
 
-Настройте artifact-control и Invoker по разделу 2: dev helper создаёт `ca.crt`, `backend.*`, `minio/`, `invoker.*`, `invoker.json` и `state/`, но не устанавливает сервисы и не создаёт вторую идентичность для Lua. В `artifacts.env` для dev используйте значения БД/S3 из `deploy/dev.env` с loopback-адресами из раздела 2.2. Для долговременного dev можно использовать шаблоны этого runbook с отдельным именем unit и путями, настроенными под dev; в частности, stack unit должен вызывать `deploy/up.sh --dev`, а artifact-control зависеть от этого dev stack. Не заменяйте текущий dev unit production unit с другим env. `PODTEST_SKIP_BUILD=1` допустим, если нужные образы уже собраны или загружены.
+Настройте Invoker по разделу 2. Dev helper создаёт `ca.crt`, `backend.*`, `minio/`, `invoker.*`, `invoker.json` и `state/`. Artifact-control запускается в составе dev Compose с настройками из `deploy/dev.env`. При обновлении dev-стенда выполните переход с прежнего unit по [README](../README.md#dev-стенд-с-invoker). `PODTEST_SKIP_BUILD=1` допустим, если нужные образы уже собраны или загружены.
 
 ### Сквозной smoke
 
@@ -407,7 +393,7 @@ curl -fsS http://localhost:8088/api/v1/health/ready
 |---|---|
 | `This revision does not accept submissions.` | Проверьте `execution_available` текущей **закреплённой** ревизии, наличие пакета и языка. Если Lua опубликована с `execution_ready=false`, включите Lua, опубликуйте новую ревизию и явно переключите **Configure → Pinned revision**. Перезапуск не меняет опубликованную ревизию. |
 | `testing_error` сразу после отправки | Проверьте `JUDGING_NO_INVOKER` в `backend-worker`, запуск с нужным overlay и формат ревизии. После исправления отправьте заново или выполните Rejudge. |
-| Попытка висит в `queued` | Сверьте SHA `backend` в Compose и хостового `backend invoker-artifacts`; проверьте публикацию outbox, доставку и ACK в JetStream, а также стадии Claim по журналам. Stream `PODTEST_JUDGING`, durable `podtest-standard` (`podtest.judging.jobs.v1`) и `podtest-scripted-lua` (`podtest.judging.lua.v1`). Не сбрасывайте stream или consumer для диагностики. |
+| Попытка висит в `queued` | Проверьте журналы `backend-worker` и `podtest-artifacts`, публикацию outbox, доставку и ACK в JetStream и стадии Claim. Оба формата используют stream `PODTEST_JUDGING`, durable `podtest-standard` и subject `podtest.judging.jobs.v1`. |
 | Потеря heartbeat, mTLS/Claim ошибки | Проверьте статус/журналы units, разные UUID, совпадение UUID/CN, свежесть heartbeat, доступность порта и сертификаты. В `invokers` ожидаются свежие регистрации `{standard}` и `{scripted_lua}`; capacity может временно стать нулевой при работе. |
 | Не скачиваются исходник или пакет / `403` от S3 | Проверьте точное совпадение origin, SAN/CA, время на всех узлах, доступность MinIO. Не публикуйте полный presigned URL в логах. |
 | Упал Lua или контейнеры не стартуют | Проверьте `PODTEST_LUA_LIBRARIES`, bwrap и namespaces, Podman socket/API, rootless cgroups, дисковое место и ID доверенных образов. Не обходите sandbox привилегиями. |
@@ -415,9 +401,10 @@ curl -fsS http://localhost:8088/api/v1/health/ready
 Команды наблюдения (на соответствующих хостах, без вывода env и ключей):
 
 ```sh
-systemctl --user status podtest-stack podtest-artifacts
+systemctl --user status podtest-stack
 journalctl --user -u podtest-execution@standard -u podtest-execution@lua -n 100 --no-pager
-journalctl --user -u podtest-artifacts -u podtest-grader -n 100 --no-pager
+journalctl --user -u podtest-grader -n 100 --no-pager
+podman logs --tail 100 podtest_podtest-artifacts_1
 podman logs --tail 100 podtest_backend-worker_1
 podman exec podtest_postgres_1 psql -U podtest -d podtest -c \
   'SELECT id,capabilities,capacity,clock_timestamp()-last_heartbeat AS age FROM invokers;'

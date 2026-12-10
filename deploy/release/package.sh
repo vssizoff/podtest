@@ -13,5 +13,5 @@ for name in backend nginx; do
   podman build -t "$tag" -f "deploy/$name.Dockerfile" .
   podman save --format oci-archive -o "$output/$name.oci.tar" "$tag"
 done
-cp deploy/podtest-{stack,artifacts,grader,execution@}.service "$output/"
+cp deploy/podtest-{stack,grader,execution@}.service "$output/"
 python3 deploy/release/manifest.py create "$output" "$PODTEST_SHA" "$INVOKER_SHA" "$PODTEST_STANDARD_SH_IMAGE" "$PODTEST_STANDARD_JS_IMAGE"

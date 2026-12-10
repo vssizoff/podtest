@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -15,6 +16,68 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nkeys"
 )
+
+func TestSharedQueueUpgrade(t *testing.T) {
+	if os.Getenv("PODTEST_PROTECTED_ACCEPTANCE") != "1" {
+		t.Skip("requires a disposable rootless Podman broker")
+	}
+	container := strings.TrimSpace(commandOK(t, "podman", "run", "-d", "-p", "127.0.0.1::4222",
+		"docker.io/library/nats:2.11.8-alpine", "-js"))
+	t.Cleanup(func() { commandOK(t, "podman", "rm", "-fv", container) })
+	addr := strings.TrimSpace(commandOK(t, "podman", "port", container, "4222"))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	nc, err := nats.Connect("nats://"+addr, nats.Timeout(time.Second), nats.RetryOnFailedConnect(true), nats.ReconnectWait(100*time.Millisecond))
+	must(err)
+	defer nc.Close()
+	must(nc.FlushWithContext(ctx))
+	js, err := nc.JetStream(nats.Context(ctx))
+	must(err)
+	_, err = js.AddStream(&nats.StreamConfig{Name: jobStream, Subjects: []string{Subject, legacyLuaSubject}, Retention: nats.WorkQueuePolicy, Storage: nats.FileStorage})
+	must(err)
+	must(provisionConsumer(ctx, js, jobConsumer, Subject))
+	must(provisionConsumer(ctx, js, legacyLuaConsumer, legacyLuaSubject))
+	_, err = js.Publish(Subject, []byte("standard backlog"))
+	must(err)
+	_, err = js.Publish(legacyLuaSubject, []byte("legacy Lua backlog"))
+	must(err)
+	before, err := js.ConsumerInfo(jobStream, jobConsumer)
+	must(err)
+	legacy, err := js.PullSubscribe(legacyLuaSubject, legacyLuaConsumer, nats.Bind(jobStream, legacyLuaConsumer))
+	must(err)
+	rejectUpgrade := func() {
+		t.Helper()
+		if err := provisionStandardQueue(ctx, js); err == nil || !strings.Contains(err.Error(), "legacy Lua queue contains messages") {
+			t.Fatalf("upgrade with Lua backlog returned %v", err)
+		}
+	}
+	rejectUpgrade()
+	messages, err := legacy.Fetch(1, nats.Context(ctx))
+	must(err)
+	rejectUpgrade()
+	must(messages[0].AckSync(nats.Context(ctx)))
+	must(provisionStandardQueue(ctx, js))
+	must(provisionStandardQueue(ctx, js))
+	stream, err := js.StreamInfo(jobStream)
+	must(err)
+	if len(stream.Config.Subjects) != 1 || stream.Config.Subjects[0] != Subject || stream.State.Consumers != 1 {
+		t.Fatalf("unexpected shared queue: %+v", stream)
+	}
+	if _, err := js.ConsumerInfo(jobStream, legacyLuaConsumer); !errors.Is(err, nats.ErrConsumerNotFound) {
+		t.Fatalf("legacy Lua consumer lookup returned %v", err)
+	}
+	after, err := js.ConsumerInfo(jobStream, jobConsumer)
+	must(err)
+	if before.NumPending != 1 || after.NumPending != before.NumPending || after.Delivered != before.Delivered || !after.Created.Equal(before.Created) {
+		t.Fatalf("upgrade changed Standard durable or backlog: before=%+v after=%+v", before, after)
+	}
+}
 
 type queueFixture struct {
 	url, ca, dir, name string
@@ -187,7 +250,7 @@ func TestProtectedQueueRoles(t *testing.T) {
 	_, admin := f.connection(t, "bootstrap")
 	publisher, js := f.connection(t, "publisher")
 	standard, _ := f.connection(t, "standard")
-	lua, _ := f.connection(t, "lua")
+	lua, luaJS := f.connection(t, "lua")
 	cert, err := os.ReadFile(f.ca)
 	must(err)
 	roots := x509.NewCertPool()
@@ -226,7 +289,9 @@ func TestProtectedQueueRoles(t *testing.T) {
 	deny(publisher, "$JS.API.CONSUMER.MSG.NEXT.PODTEST_JUDGING.podtest-standard")
 	deny(publisher, "$JS.API.STREAM.UPDATE.PODTEST_JUDGING")
 	deny(standard, "$JS.API.CONSUMER.MSG.NEXT.PODTEST_JUDGING.podtest-scripted-lua")
-	deny(lua, "$JS.ACK.PODTEST_JUDGING.podtest-standard.1.1.1.1.1")
+	deny(lua, "$JS.API.CONSUMER.MSG.NEXT.PODTEST_JUDGING.podtest-scripted-lua")
+	_, err = luaJS.ConsumerInfo(jobStream, jobConsumer, nats.Context(ctx))
+	must(err)
 	deny(lua, Subject)
 	_, err = js.Publish(Subject, []byte("backlog"), nats.Context(ctx))
 	must(err)

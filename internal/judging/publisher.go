@@ -24,7 +24,7 @@ type publication struct {
 
 const eligiblePublication = ` FROM outbox_events e JOIN queue_entries q ON q.attempt_id::text=e.dedup_key
 	JOIN judging_attempts j ON j.id=q.attempt_id JOIN problem_revisions r ON r.id=j.target_problem_revision_id
-	WHERE e.published_at IS NULL AND e.topic IN ($1,$2) AND q.status='queued' AND j.status='queued' AND ` + problem.RunnableRevisionSQL
+	WHERE e.published_at IS NULL AND e.topic=$1 AND q.status='queued' AND j.status='queued' AND ` + problem.RunnableRevisionSQL
 
 func reservePublication(ctx context.Context, pool *pgxpool.Pool) (p publication, err error) {
 	// A single autocommitted SQL statement: no locks are carried into Publish.
@@ -33,7 +33,7 @@ func reservePublication(ctx context.Context, pool *pgxpool.Pool) (p publication,
 		ORDER BY e.created_at,e.id LIMIT 1 FOR UPDATE OF e SKIP LOCKED)
 		UPDATE outbox_events e SET publish_token=gen_random_uuid(),publish_reserved_until=clock_timestamp()+interval '10 seconds'
 		FROM candidate c WHERE e.id=c.id RETURNING e.id,e.topic,e.dedup_key,e.publish_token,e.payload`,
-		Subject, luaSubject).Scan(&p.id, &p.topic, &p.dedup, &p.token, &p.data)
+		Subject).Scan(&p.id, &p.topic, &p.dedup, &p.token, &p.data)
 	return
 }
 
@@ -118,7 +118,7 @@ func runPublisher(ctx context.Context, pool *pgxpool.Pool, js jobPublisher) {
 			var expired int64
 			err := pool.QueryRow(ctx, `SELECT coalesce(extract(epoch FROM clock_timestamp()-min(e.created_at)),0)::float8,
 				count(*) FILTER (WHERE e.publish_reserved_until<=clock_timestamp())`+eligiblePublication,
-				Subject, luaSubject).Scan(&oldest, &expired)
+				Subject).Scan(&oldest, &expired)
 			if err == nil {
 				slog.Info("judging outbox health", "oldest_seconds", oldest, "expired_reservations", expired)
 			} else if ctx.Err() == nil {

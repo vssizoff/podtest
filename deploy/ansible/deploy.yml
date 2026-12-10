@@ -58,14 +58,14 @@
         src: "{{ site_dir }}/{{ inventory_hostname }}/{{ item }}"
         dest: "{{ cfg }}/{{ item }}"
         mode: '0600'
-      loop: [stack.env, ca.crt, artifacts.env, backend.crt, backend.key, minio/public.crt, minio/private.key]
+      loop: [stack.env, ca.crt, backend.crt, backend.key, minio/public.crt, minio/private.key]
       no_log: true
     - name: Install systemd units
       ansible.builtin.copy:
         src: "{{ release_dir }}/{{ item }}"
         dest: "{{ units }}/{{ item }}"
         mode: '0644'
-      loop: [podtest-stack.service, podtest-artifacts.service, podtest-grader.service]
+      loop: [podtest-stack.service, podtest-grader.service]
     - name: Stage verified OCI archives
       ansible.builtin.copy:
         src: "{{ release_dir }}/{{ item }}.oci.tar"
@@ -113,13 +113,24 @@
           - hostvars.localhost.release_manifest is defined
           - hostvars.localhost.release_manifest.podtest_sha == podtest_revision
           - hostvars.localhost.release_manifest.invoker_sha == invoker_revision
-    - name: Stop host services during migration
+    - name: Stop Grader during migration
       ansible.builtin.systemd_service:
-        name: "{{ item }}"
+        name: podtest-grader.service
         scope: user
         daemon_reload: true
         state: stopped
-      loop: [podtest-grader.service, podtest-artifacts.service]
+    - name: Check for the previous artifact control unit
+      ansible.builtin.command:
+        argv: [systemctl, --user, show, --property=LoadState, --value, podtest-artifacts.service]
+      register: legacy_artifacts_unit
+      changed_when: false
+    - name: Stop and disable the previous artifact control unit
+      ansible.builtin.systemd_service:
+        name: podtest-artifacts.service
+        scope: user
+        enabled: false
+        state: stopped
+      when: legacy_artifacts_unit.stdout == 'loaded'
     - name: Install matching Backend binary
       ansible.builtin.copy:
         src: "{{ release_dir }}/backend"
@@ -149,12 +160,6 @@
       until: minio_ready.status | default(0) == 200
       retries: 10
       delay: 3
-    - name: Start artifact control
-      ansible.builtin.systemd_service:
-        name: podtest-artifacts.service
-        scope: user
-        enabled: true
-        state: started
     - name: Check that artifact control is listening
       ansible.builtin.wait_for:
         host: "{{ podtest_control_probe_host | default('127.0.0.1') }}"
@@ -207,6 +212,7 @@
           - hostvars.localhost.release_manifest.invoker_sha == invoker_revision
           - invoker_formats | length > 0
           - invoker_formats | difference(['standard', 'lua']) | length == 0
+          - not (invoker_enable_lua | default(false) | bool) or invoker_formats == ['standard']
           - (invoker_images | default([]) | reject('match', '^.+@sha256:[0-9a-f]{64}$') | list | length) == 0
     - name: Prepare Invoker directories
       ansible.builtin.file:
@@ -242,7 +248,7 @@
         src: "{{ release_dir }}/{{ item }}"
         dest: "{{ home }}/.local/bin/{{ item }}"
         mode: '0755'
-      loop: "{{ ['podtest-invoker', 'podtest-lua-runner'] if 'lua' in invoker_formats else ['podtest-invoker'] }}"
+      loop: "{{ ['podtest-invoker', 'podtest-lua-runner'] if 'lua' in invoker_formats or (invoker_enable_lua | default(false) | bool) else ['podtest-invoker'] }}"
     - name: Install Invoker service
       ansible.builtin.copy:
         src: "{{ release_dir }}/podtest-execution@.service"
