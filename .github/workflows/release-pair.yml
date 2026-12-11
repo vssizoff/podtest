@@ -61,7 +61,7 @@ jobs:
           output="$RUNNER_TEMP/podtest-release"
           (cd backend && go test ./... && go build -trimpath -o "$output/backend" ./cmd/backend)
           cd invoker
-          args=(-Doptimize=ReleaseSafe -Dartifact-control=true -Dstandard-worker=true -Dlua-runner=true)
+          args=(-Dcpu=baseline -Doptimize=ReleaseSafe -Dartifact-control=true -Dstandard-worker=true -Dlua-runner=true)
           if [[ -n ${PODTEST_GRPC_PREFIX:-} ]]; then args+=("-Dgrpc-prefix=$PODTEST_GRPC_PREFIX"); fi
           zig build test "${args[@]}"
           zig build "${args[@]}" --prefix "$RUNNER_TEMP/podtest-invoker"

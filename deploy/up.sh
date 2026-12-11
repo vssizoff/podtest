@@ -26,8 +26,23 @@ elif [ -n "${PODTEST_NPM_REGISTRY:-}" ]; then
 else
     compose "$@" build backend-api nginx
 fi
-# The optional service name expands to zero or one arguments.
-compose "$@" up -d --no-build --no-deps postgres nats minio $oidc_service
+
+up_help=$(compose up --help)
+legacy_compose=
+if ! printf '%s\n' "$up_help" | grep -q -- '--wait-timeout'; then
+    legacy_compose=1
+    # Compose 1.4 tries to create existing containers and cannot read their
+    # config hashes on Podman 6.2. Create once, then start each stage explicitly.
+    containers=$(compose "$@" ps -q)
+    if [ -n "$containers" ]; then
+        compose "$@" down
+    fi
+    compose "$@" up --no-start --no-build --no-deps \
+        postgres nats minio openfga backend-api backend-worker nginx $oidc_service $artifacts_service
+    compose "$@" start postgres nats minio $oidc_service
+else
+    compose "$@" up -d --no-build --no-deps postgres nats minio $oidc_service
+fi
 attempt=0
 until compose "$@" exec -T postgres sh -c 'pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' >/dev/null 2>&1; do
     attempt=$((attempt + 1))
@@ -39,7 +54,40 @@ until compose "$@" exec -T postgres sh -c 'pg_isready -h 127.0.0.1 -U "$POSTGRES
 done
 compose "$@" run --rm --no-deps db-migrate
 compose "$@" run --rm --no-deps openfga-migrate
-compose "$@" up -d --no-build --no-deps openfga
+if [ -n "$legacy_compose" ]; then
+    compose "$@" start openfga
+else
+    compose "$@" up -d --no-build --no-deps openfga
+fi
 compose "$@" run --rm --no-deps storage-init
 compose "$@" run --rm --no-deps openfga-model
-compose "$@" up -d --no-build --no-deps --force-recreate --wait --wait-timeout 60 backend-api backend-worker nginx $artifacts_service
+if [ -n "$legacy_compose" ]; then
+    compose "$@" start backend-api backend-worker nginx $artifacts_service
+else
+    compose "$@" up -d --no-build --no-deps --force-recreate backend-api backend-worker nginx $artifacts_service
+fi
+
+# Compose ps -q works on both versions and scopes inspection to this project.
+attempt=0
+while :; do
+    containers=$(compose "$@" ps -q)
+    ready=
+    if [ -n "$containers" ]; then
+        ready=$(podman inspect --type container --format '{{if and .State.Running (or (not .Config.Healthcheck) (eq .State.Health.Status "healthy"))}}{{index .Config.Labels "com.docker.compose.service"}}{{end}}' $containers)
+    fi
+    pending=
+    for service in backend-api backend-worker nginx $artifacts_service; do
+        if ! printf '%s\n' "$ready" | grep -Fxq "$service"; then
+            pending="$pending $service"
+        fi
+    done
+    if [ -z "$pending" ]; then
+        break
+    fi
+    attempt=$((attempt + 1))
+    if [ "$attempt" -ge 60 ]; then
+        echo "Services did not become ready within 60 attempts:$pending" >&2
+        exit 1
+    fi
+    sleep 1
+done

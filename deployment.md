@@ -110,7 +110,7 @@ scp "$PWD/dist"/* "$APP:$RELEASE_DIR_ON_APP/"
 PODTEST_BUILD_NATIVE=1 bash deploy/build-release.sh "$PWD/dist"
 ```
 
-По умолчанию скрипт собирает `ReleaseSafe` с artifact-control, Standard worker и Lua runner. `PODTEST_BUILD_TESTS=1` включает `zig build test`, `PODTEST_LUA_RUNNER=0` отключает Lua runner. Полный список переменных описан в начале `deploy/build-release.sh`.
+По умолчанию скрипт собирает `ReleaseSafe` с artifact-control, Standard worker и Lua runner. Для x86-64 он использует `-Dcpu=baseline`, чтобы бинарники запускались на узлах без AVX2. Системные библиотеки CachyOS также должны соответствовать CPU узлов. `PODTEST_BUILD_TESTS=1` включает `zig build test`, `PODTEST_LUA_RUNNER=0` отключает Lua runner. Полный список переменных описан в начале `deploy/build-release.sh`.
 
 На главном сервере проверьте артефакты:
 
@@ -482,6 +482,8 @@ ansible -i "$INVENTORY" invokers_lua -m shell \
 
 Сохраните `deploy/ansible/invokers-deploy.yml`. Тег `install` устанавливает файлы, а тег `start` запускает службы после старта приложения. Для Standard и Standard с Lua используется один экземпляр `podtest-execution@standard`.
 
+Если плейбук лежит вне `deploy/ansible`, разместите `site/` рядом с плейбуком или передайте `-e site=/абсолютный/путь/к/site`. Перед запуском `install` на всю группу подготовьте каталог `site/<inventory_hostname>/standard/` для каждого узла из inventory.
+
 ```yaml
 ---
 - name: Deploy Podtest Invokers
@@ -489,19 +491,29 @@ ansible -i "$INVENTORY" invokers_lua -m shell \
   gather_facts: true
   serial: 1
   any_errors_fatal: true
-  become: false
   vars:
+    ansible_become: false
     home: "{{ ansible_facts.env.HOME }}"
     cfg: "{{ home }}/.config/podtest"
     site: "{{ playbook_dir }}/site"
+    invoker_config_files: [invoker.json, invoker.env, client.crt, client.key, control-ca.crt, s3-ca.crt]
     tunnel_key_src: "{{ lookup('env', 'HOME') }}/.ssh/podtest-forward"
-  environment:
-    XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts.user_uid }}"
-    DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ ansible_facts.user_uid }}/bus"
+    user_systemd_env:
+      XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts.user_uid }}"
+      DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ ansible_facts.user_uid }}/bus"
   tasks:
     - name: Install Invoker files
       tags: [install]
+      environment: "{{ user_systemd_env }}"
       block:
+        - name: Check config sources on the controller
+          ansible.builtin.assert:
+            that: config_source is file
+            fail_msg: "Missing Invoker config source on the controller: {{ config_source }}"
+          vars:
+            config_source: "{{ site }}/{{ inventory_hostname }}/standard/{{ item }}"
+          loop: "{{ invoker_config_files }}"
+
         - name: Check whether the Invoker unit is installed
           ansible.builtin.stat:
             path: "{{ home }}/.config/systemd/user/podtest-execution@.service"
@@ -543,7 +555,7 @@ ansible -i "$INVENTORY" invokers_lua -m shell \
 
         - name: Install Invoker unit
           ansible.builtin.copy:
-            src: "{{ playbook_dir }}/../podtest-execution@.service"
+            src: "{{ lookup('env', 'HOME') }}/podtest/deploy/podtest-execution@.service"
             dest: "{{ home }}/.config/systemd/user/podtest-execution@.service"
             mode: '0644'
 
@@ -584,11 +596,12 @@ ansible -i "$INVENTORY" invokers_lua -m shell \
             src: "{{ site }}/{{ inventory_hostname }}/standard/{{ item }}"
             dest: "{{ cfg }}/standard/{{ item }}"
             mode: '0600'
-          loop: [invoker.json, invoker.env, client.crt, client.key, control-ca.crt, s3-ca.crt]
+          loop: "{{ invoker_config_files }}"
           no_log: true
 
     - name: Start Invoker services
       tags: [start]
+      environment: "{{ user_systemd_env }}"
       block:
         - name: Enable Podman socket
           ansible.builtin.systemd_service:
