@@ -163,7 +163,7 @@ JUDGING_ENABLE_LUA=true
 
 Для собственных языков Scripted Lua обновите API, artifact-control и все Lua Invokers, затем задайте `JUDGING_ENABLE_LUA_IMAGES=true` в окружении Compose. В черновике автор задаёт локальный ID либо `registry.example.org/team/image@sha256:…` и массив аргументов с абсолютным путём к исполняемому файлу. Для автоматической загрузки настройте `PODTEST_LUA_REGISTRIES` (список хостов через запятую) на каждом Lua Invoker. Используйте доверенные registry и выделенное хранилище Podman с квотой: загруженные базовые образы сохраняются в локальном кэше.
 
-Авторский Containerfile поддерживает `FROM $BASE` и явные `COPY <file> /<destination>`; файлы берутся из `build/<language-code>/` в ZIP ревизии. Сборка выполняется на Invoker без сети; `RUN`, `ADD` и многостадийная сборка пока не поддерживаются. `container_open('solution/source')` предоставляет исходник по пути `/podtest-source` только для чтения.
+Авторский Containerfile поддерживает `FROM $BASE`, явные `COPY <file> /<destination>` и однострочные `RUN <command>`; файлы `COPY` берутся из `build/<language-code>/` в ZIP ревизии. Сборка выполняется на Invoker с сетью, поэтому `RUN` может скачивать конкретные зависимости; `ADD`, `ENV` и многостадийная сборка не поддерживаются. Сетевой режим задаётся в `standard/invoker.env` через `PODTEST_LUA_BUILD_NETWORK`: `private` (по умолчанию, изолированная сеть сборки Podman), `host` (сеть узла) или `none` (сборка без сети). Таймаут сборки задаётся `PODTEST_LUA_BUILD_TIMEOUT_SECONDS` (по умолчанию 300, максимум 1800). `container_open('solution/source')` предоставляет исходник по пути `/podtest-source` только для чтения.
 
 Для объявления языка в ZIP используйте [`scripted_lua.json`](../docs/scripted-lua.md) и отдельный Containerfile в `build/<language-code>/`. Временный образ удаляется после прогона; базовый образ остаётся в локальном кэше.
 
@@ -201,7 +201,11 @@ PODTEST_STANDARD_JS_IMAGE_ID=REPLACE
 ```dotenv
 PODTEST_LUA_RUNNER=/home/podtest/.local/bin/podtest-lua-runner
 PODTEST_LUA_LIBRARIES=REPLACE_WITH_COLON_SEPARATED_ABSOLUTE_PATHS
+PODTEST_LUA_BUILD_NETWORK=private
+PODTEST_LUA_BUILD_TIMEOUT_SECONDS=300
 ```
+
+`PODTEST_LUA_BUILD_NETWORK=none` возвращает сборку пользовательских образов без сети. `private` использует штатную изолированную сеть rootless Podman и подходит для скачивания зависимостей; `host` даёт сборочному контейнеру сеть узла и применяется только при необходимости. Сборка расходует общий дедлайн прогона: если она регулярно упирается в таймаут, увеличьте `run_timeout_seconds` в `invoker.json` и лимиты очерёдности/аренды.
 
 Получите пути **на узле, где runner будет исполняться**, включая динамический загрузчик:
 

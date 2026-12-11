@@ -464,7 +464,11 @@ PODTEST_STANDARD_JS_IMAGE_ID=REPLACE
 ```dotenv
 PODTEST_LUA_RUNNER=/home/admin/.local/bin/podtest-lua-runner
 PODTEST_LUA_LIBRARIES=REPLACE_COLON_SEPARATED_ABSOLUTE_PATHS
+PODTEST_LUA_BUILD_NETWORK=private
+PODTEST_LUA_BUILD_TIMEOUT_SECONDS=300
 ```
+
+`PODTEST_LUA_BUILD_NETWORK` управляет сетью сборки пользовательских образов Scripted Lua (`private`, `host` или `none`). `private` включён по умолчанию и позволяет `RUN` скачивать зависимости.
 
 Для `serve-standard` с обоими форматами нужны образы SH и JS. Дополнительные образы задаются через `PODTEST_TESTLIB_IMAGE_ID`, `PODTEST_STANDARD_CPP23_IMAGE_ID`, `PODTEST_STANDARD_PYTHON314_IMAGE_ID`. Если используете эти образы, добавьте их digest в `invoker_images` и получите их ID той же командой.
 

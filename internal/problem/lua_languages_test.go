@@ -39,14 +39,20 @@ func TestLuaContainerfile(t *testing.T) {
 	for _, tc := range []struct {
 		name, recipe string
 		valid        bool
+		needsContext bool
 	}{
-		{"copy from revision", "FROM $BASE\nCOPY bin/launcher /opt/launcher", true},
-		{"literal base", "FROM " + image + "\nCOPY bin/launcher /opt/launcher", true},
-		{"different base", "FROM other.example.org/base\nCOPY bin/launcher /opt/launcher", false},
-		{"command", "FROM $BASE\nRUN echo test", false},
-		{"remote file", "FROM $BASE\nADD https://example.org/file /opt/file", false},
-		{"outside context", "FROM $BASE\nCOPY ../launcher /opt/launcher", false},
-		{"second stage", "FROM $BASE\nCOPY bin/launcher /opt/launcher\nFROM $BASE", false},
+		{"copy from revision", "FROM $BASE\nCOPY bin/launcher /opt/launcher", true, true},
+		{"literal base", "FROM " + image + "\nCOPY bin/launcher /opt/launcher", true, true},
+		{"copy and install", "FROM $BASE\nCOPY requirements.txt /tmp/requirements.txt\nRUN pip install --no-cache-dir -r /tmp/requirements.txt", true, true},
+		{"run only", "FROM $BASE\nRUN apk add --no-cache curl", true, false},
+		{"different base", "FROM other.example.org/base\nCOPY bin/launcher /opt/launcher", false, false},
+		{"unknown instruction", "FROM $BASE\nENV FOO=bar", false, false},
+		{"empty command", "FROM $BASE\nRUN", false, false},
+		{"continuation", "FROM $BASE\nRUN echo test \\", false, false},
+		{"remote file", "FROM $BASE\nADD https://example.org/file /opt/file", false, false},
+		{"outside context", "FROM $BASE\nCOPY ../launcher /opt/launcher", false, false},
+		{"second stage", "FROM $BASE\nCOPY bin/launcher /opt/launcher\nFROM $BASE", false, false},
+		{"no instructions", "FROM $BASE", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			configured := runtime
@@ -59,10 +65,15 @@ func TestLuaContainerfile(t *testing.T) {
 				return
 			}
 			manifest := revisionManifest{LuaRuntimes: map[string]LuaRuntime{"custom": configured}}
-			if err := manifest.prepareLuaBuilds(nil); !errors.Is(err, ErrInvalid) {
-				t.Fatalf("missing context: %v", err)
+			if tc.needsContext {
+				if err := manifest.prepareLuaBuilds(nil); !errors.Is(err, ErrInvalid) {
+					t.Fatalf("missing context: %v", err)
+				}
 			}
-			files := map[string][]byte{"build/custom/bin/launcher": []byte("#!/bin/sh\n")}
+			files := map[string][]byte{
+				"build/custom/bin/launcher":     []byte("#!/bin/sh\n"),
+				"build/custom/requirements.txt": []byte("requests\n"),
+			}
 			if err := manifest.prepareLuaBuilds(files); err != nil {
 				t.Fatal(err)
 			}

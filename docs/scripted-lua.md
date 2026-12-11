@@ -45,9 +45,18 @@ FROM $BASE
 COPY launcher.py /opt/launcher.py
 ```
 
-Для `python_alt` второй Containerfile копирует свой `launcher.py` в `/srv/launcher.py`.
+Для `python_alt` второй Containerfile копирует свой `launcher.py` в `/srv/launcher.py`. Зависимости можно установить во время сборки, например:
 
-Containerfile в UTF-8 занимает до 16 КиБ. После `FROM $BASE` (или `FROM` с тем же `image`) допускается от 1 до 32 инструкций `COPY <file> /<destination>`. Исходники `COPY` берутся из `build/<code>/`. Лимиты контекста составляют 1 МиБ на файл и 3 МиБ суммарно по инструкциям `COPY`. Invoker собирает временный образ без сети. Зависимости заранее устанавливаются в базовый образ.
+```Dockerfile
+FROM $BASE
+COPY requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir -r /tmp/requirements.txt
+COPY launcher.py /opt/launcher.py
+```
+
+`RUN` выполняется в контейнере сборки от root и с сетевым доступом; не передавайте в него секреты и не используйте непроверенные URL.
+
+Containerfile в UTF-8 занимает до 16 КиБ. После `FROM $BASE` (или `FROM` с тем же `image`) допускаются инструкции `COPY <file> /<destination>` и однострочные `RUN <command>`; многостадийная сборка, `ADD`, `ENV` и другие инструкции не поддерживаются. Исходники `COPY` берутся из `build/<code>/`. Лимиты контекста составляют 1 МиБ на файл и 3 МиБ суммарно по инструкциям `COPY`. Invoker собирает временный образ с включённой сетью, поэтому `RUN` может скачивать конкретные зависимости из доверенных registry и пакетных репозиториев. Сетевой режим сборки задаётся на Invoker переменной `PODTEST_LUA_BUILD_NETWORK` (`private` по умолчанию, `host` или `none` для запрета сети), а таймаут — `PODTEST_LUA_BUILD_TIMEOUT_SECONDS` (по умолчанию 300). Для повторяемости фиксируйте версии пакетов и используйте доверенные источники.
 
 ## Валидация и публикация
 

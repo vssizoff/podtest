@@ -1,2 +1,4 @@
 FROM $BASE
+COPY requirements.txt /tmp/requirements.txt
+RUN python -m pip install --no-cache-dir -r /tmp/requirements.txt
 COPY check_ping.py /opt/check_ping.py

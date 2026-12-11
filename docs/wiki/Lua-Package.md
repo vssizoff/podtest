@@ -173,6 +173,8 @@ podman image inspect --format '{{.Id}}' localhost/my-runtime:example
 
 ```dockerfile
 FROM $BASE
+COPY requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir -r /tmp/requirements.txt
 COPY launcher.py /opt/launcher.py
 COPY cases.tsv /opt/cases.tsv
 ```
@@ -181,16 +183,20 @@ COPY cases.tsv /opt/cases.tsv
 
 - `FROM $BASE` или `FROM <тот же image>`; ровно один `FROM`.
 - От 1 до 32 инструкций `COPY <file> /<destination>`.
-- Другие инструкции (`RUN`, `ADD`, `ENV`, второй `FROM`) запрещены.
+- Однострочные `RUN <command>` выполняются после `FROM` в указанном порядке.
+- Другие инструкции (`ADD`, `ENV`, второй `FROM`) запрещены.
 - `COPY` берёт файлы из `build/<code>/`; `..` и выход за каталог запрещены.
 - Размер одного исходника — до 1 МиБ, суммарно — до 3 МиБ.
 - Containerfile — UTF-8, до 16 КиБ, без NUL.
-- Сборка идёт без сети; зависимости должны быть установлены в базовом образе.
+- Сборка идёт с сетью, поэтому `RUN` может скачивать конкретные зависимости;
+  режим задаётся `PODTEST_LUA_BUILD_NETWORK` (`private` по умолчанию, `host`
+  или `none`), таймаут — `PODTEST_LUA_BUILD_TIMEOUT_SECONDS`.
 - Временный образ удаляется после прогона; базовый образ остаётся в кэше.
 
-Если нужен образ с зависимостями (например, FastAPI), соберите его заранее и
-укажите его ID в `image`. `Containerfile` задачи должен только копировать
-небольшие файлы поверх готового образа.
+Зависимости можно устанавливать в `RUN` или заранее собрать готовый образ и
+указать его ID в `image`. `Containerfile` задачи удобно использовать для
+небольших файлов и установки зафиксированных версий пакетов поверх готового
+образа.
 
 ### Важно про запуск
 

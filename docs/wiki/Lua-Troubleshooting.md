@@ -43,7 +43,7 @@ Lua exit status 0, 3 test verdicts, problem score supplied: true
 | `language "…" is already enabled on the draft; remove it there to use scripted_lua.json` | код включён и в черновике, и в пакете | удалите язык из настроек черновика |
 | `language code "…" is reserved for a built-in language` | код занят встроенным языком | выберите другой код |
 | `provide a full local image ID or registry image pinned by digest` | тег вместо ID/digest или относительный `argv[0]` | укажите `sha256:<64 hex>` или `host/path@sha256:<64 hex>` |
-| `Containerfile supports FROM $BASE and up to 32 COPY <file> /<destination> instructions` | `RUN`, `ADD`, второй `FROM`, неверный `COPY` | оставьте только `FROM` и `COPY` |
+| `Containerfile must start with FROM $BASE and supports only COPY and RUN instructions` | неверный первый `FROM`, `ADD`, `ENV`, второй `FROM` или пустой `RUN` | оставьте `FROM`, `COPY` и однострочные `RUN` |
 | `missing or empty build/<code>/Containerfile` | указан несуществующий файл | проверьте путь относительно `build/<code>/` |
 | `invalid or missing build/<code>/<file> (limit 1 MiB per file, 3 MiB total)` | нет файла `COPY` или превышен размер | добавьте файл, уменьшите размер |
 | `runner.lua exceeds 256 KiB` | слишком большой сценарий | сократите `runner.lua` |
@@ -65,6 +65,14 @@ Lua exit status 0, 3 test verdicts, problem score supplied: true
 
 `testing_error` — это `error` попытки, а не вердикт решения. Причины делятся на
 две группы.
+
+Если ошибка появляется сразу после отправки, у попытки нет артефактов, а в логе
+Invoker есть `cannot resolve Lua image ...: LuaRegistryNotAllowed`, значит
+registry-хост из `image` не входит в `PODTEST_LUA_REGISTRIES`. Валидация и
+публикация при этом проходят: allowlist проверяется только во время исполнения.
+Добавьте хост в переменную, например
+`PODTEST_LUA_REGISTRIES=mirror.gcr.io,docker.io`, перезапустите Invoker и
+нажмите **Rejudge** для попытки.
 
 ### 3.1. Ошибка в `runner.lua`
 
@@ -206,9 +214,9 @@ Sandbox получает около 270 секунд при стандартно
 | `argv[0]` не найден | образ содержит другой путь, например `python3` вместо `python` | проверьте путь в образе |
 | `image` не найден | ID в хранилище другого пользователя | соберите/загрузите образ от пользователя Invoker |
 | registry 403/404 | хост не разрешён или digest неверен | добавьте хост в `PODTEST_LUA_REGISTRIES`, проверьте digest |
-| сборка Containerfile падает | `FROM` не `$BASE`/не тот же image, `RUN`/`ADD`, файл вне `build/<code>/` | оставьте только `FROM` и `COPY` |
+| сборка Containerfile падает | `FROM` не `$BASE`/не тот же image, `ADD`, `ENV`, файл вне `build/<code>/`, пустой `RUN` | оставьте `FROM`, `COPY` и однострочные `RUN` |
 | `COPY` не находит файл | неверный путь или файл не в ZIP | проверьте структуру `build/<code>/` |
-| зависимость отсутствует | её нет в базовом образе, а сеть запрещена | установите зависимость заранее |
+| зависимость отсутствует | `RUN` не установил её, а в базовом образе её нет | добавьте `RUN` с сетью, проверьте имя пакета и таймаут |
 | `__pycache__`/`Permission denied` | root FS read-only | используйте `-B`, не пишите на диск |
 | контейнер сразу выходит с `127` | неверная команда или путь | проверьте `argv` |
 | контейнер сразу выходит с `1` | launcher/решение вернули ошибку | смотрите код и stdout |
@@ -230,8 +238,9 @@ sed "s|^FROM .*|FROM $IMAGE|" build/<code>/Containerfile >/tmp/Containerfile
 podman build -t local-test -f /tmp/Containerfile build/<code>
 ```
 
-Но помните: в реальном прогоне сборка идёт без сети и только с файлами из
-`build/<code>/`.
+Но помните: в реальном прогоне сборка на Invoker идёт с сетью (`private` по
+умолчанию) и только с файлами из `build/<code>/`; `COPY`-пути должны быть
+относительными, а `RUN` не должен требовать интерактивного ввода или секретов.
 
 ## 7. Ошибки `workspace_read`
 
@@ -268,7 +277,7 @@ local expected = table.concat(parts)
 | bwrap не запускается | `/usr/bin/bwrap`, user namespaces, `--disable-userns`, права пользователя |
 | Podman недоступен | socket, rootless Podman, cgroups v2, квоты |
 | образ не найден | хранилище пользователя Invoker, registry, digest |
-| сборка образа не идёт | сеть запрещена; зависимости должны быть в базе |
+| сборка образа не идёт | `PODTEST_LUA_BUILD_NETWORK=none`, нет DNS/egress, мал таймаут | разрешите `private`, проверьте сеть и `PODTEST_LUA_BUILD_TIMEOUT_SECONDS` |
 | контейнеры остаются | worker убит; проверьте `podman ps -a` и журнал janitor |
 | диск заполнен | состояние Invoker, кэш образов, `standard-runs` |
 

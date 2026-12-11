@@ -3,9 +3,14 @@
   "languages": [
     {
       "code": "python_fastapi",
-      "title": "Python 3.11 (FastAPI)",
-      "image": "docker.io/tiangolo/uvicorn-gunicorn-fastapi@sha256:f9e278e81c8abbd9108cd8a29a72cb24bc316b7e430c582369f9c620fae22dbb",
-      "argv": ["/usr/local/bin/python", "-B", "/opt/check_ping.py", "/podtest-source"],
+      "title": "Python 3.12 (FastAPI)",
+      "image": "docker.io/library/python@sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217",
+      "argv": [
+        "/usr/local/bin/python",
+        "-B",
+        "/opt/check_ping.py",
+        "/podtest-source"
+      ],
       "containerfile": "Containerfile"
     }
   ]

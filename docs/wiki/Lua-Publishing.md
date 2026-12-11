@@ -45,7 +45,11 @@ zig build -Doptimize=ReleaseSafe \
 - `PODTEST_STANDARD_SH_IMAGE_ID` — ID доверенного образа с `/bin/sh` для
   `posix_sh`;
 - `PODTEST_LUA_REGISTRIES` — необязательный список хостов через запятую для
-  загрузки образов по digest.
+  загрузки образов по digest;
+- `PODTEST_LUA_BUILD_NETWORK` — сеть сборки пользовательских образов:
+  `private` (по умолчанию), `host` или `none`;
+- `PODTEST_LUA_BUILD_TIMEOUT_SECONDS` — таймаут сборки, по умолчанию 300,
+  максимум 1800.
 
 Пример проверки библиотек:
 

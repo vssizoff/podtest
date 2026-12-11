@@ -17,6 +17,6 @@ if args.image is not None:
 with ZipFile(args.output, "w", compression=ZIP_DEFLATED) as package:
     package.writestr("scripted_lua.json", json.dumps(config, ensure_ascii=False))
     package.write(source / "runner.lua", "runner.lua")
-    for name in ("Containerfile", "check_ping.py"):
+    for name in ("Containerfile", "requirements.txt", "check_ping.py"):
         path = f"build/python_fastapi/{name}"
         package.write(source / path, path)

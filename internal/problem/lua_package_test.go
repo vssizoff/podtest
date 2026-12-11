@@ -49,7 +49,7 @@ func TestLuaPackageLanguages(t *testing.T) {
 		{"duplicate code", entry + "," + entry, recipe},
 		{"path outside context", strings.Replace(entry, `"Containerfile"`, `"../Containerfile"`, 1), recipe},
 		{"missing recipe", entry, ""},
-		{"unsupported instruction", entry, "FROM $BASE\nRUN echo hi\n"},
+		{"unsupported instruction", entry, "FROM $BASE\nENV FOO=bar\n"},
 		{"unknown field", strings.TrimSuffix(entry, "}") + `,"extra":true}`, recipe},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

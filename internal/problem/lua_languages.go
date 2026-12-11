@@ -35,7 +35,7 @@ func (runtime LuaRuntime) validate() error {
 	if len(runtime.Containerfile) > 16<<10 || !utf8.ValidString(runtime.Containerfile) || strings.ContainsRune(runtime.Containerfile, 0) {
 		return fmt.Errorf("%w: Containerfile must be UTF-8, at most 16 KiB and contain no NUL", ErrInvalid)
 	}
-	if _, err := runtime.copyInstructions(); err != nil {
+	if _, err := runtime.containerInstructions(); err != nil {
 		return err
 	}
 	for _, arg := range runtime.Argv {
@@ -46,13 +46,23 @@ func (runtime LuaRuntime) validate() error {
 	return nil
 }
 
-// Accept only instructions we can translate to a fixed offline build. Never
+// A parsed author instruction. Exactly one field is set: COPY instructions
+// carry a source from build/<language>/ and an absolute destination, RUN
+// instructions carry the shell command verbatim.
+type luaContainerInstruction struct {
+	copySource      string
+	copyDestination string
+	run             string
+}
+
+// Accept only instructions we can replay in a fixed single-stage build. Never
 // pass the original author recipe to the Podman build API.
-func (runtime LuaRuntime) copyInstructions() ([][2]string, error) {
+func (runtime LuaRuntime) containerInstructions() ([]luaContainerInstruction, error) {
 	if runtime.Containerfile == "" {
 		return nil, nil
 	}
-	var copies [][2]string
+	var instructions []luaContainerInstruction
+	copies := 0
 	from := false
 	isSpace := func(r rune) bool { return r == ' ' || r == '\t' || r == '\r' || r == '\v' || r == '\f' }
 	for _, line := range strings.Split(runtime.Containerfile, "\n") {
@@ -65,15 +75,30 @@ func (runtime LuaRuntime) copyInstructions() ([][2]string, error) {
 			from = true
 			continue
 		}
-		if !from || len(fields) != 3 || !strings.EqualFold(fields[0], "COPY") || len(fields[1]) > 100 || len(fields[2]) > 200 || !luaBuildPath.MatchString(fields[1]) || !strings.HasPrefix(fields[2], "/") || !luaBuildPath.MatchString(fields[2][1:]) || len(copies) >= 32 {
-			return nil, fmt.Errorf("%w: Containerfile supports FROM $BASE and up to 32 COPY <file> /<destination> instructions", ErrInvalid)
+		if !from {
+			return nil, fmt.Errorf("%w: Containerfile must start with FROM $BASE and supports only COPY and RUN instructions", ErrInvalid)
 		}
-		copies = append(copies, [2]string{fields[1], fields[2]})
+		switch {
+		case strings.EqualFold(fields[0], "COPY"):
+			if len(fields) != 3 || len(fields[1]) > 100 || len(fields[2]) > 200 || !luaBuildPath.MatchString(fields[1]) || !strings.HasPrefix(fields[2], "/") || !luaBuildPath.MatchString(fields[2][1:]) || copies >= 32 {
+				return nil, fmt.Errorf("%w: COPY requires <file> /<destination> with up to 32 copies", ErrInvalid)
+			}
+			copies++
+			instructions = append(instructions, luaContainerInstruction{copySource: fields[1], copyDestination: fields[2]})
+		case strings.EqualFold(fields[0], "RUN"):
+			command := strings.TrimSpace(line[len(fields[0]):])
+			if command == "" || strings.HasSuffix(command, "\\") {
+				return nil, fmt.Errorf("%w: RUN requires a non-empty single-line command without a trailing backslash", ErrInvalid)
+			}
+			instructions = append(instructions, luaContainerInstruction{run: command})
+		default:
+			return nil, fmt.Errorf("%w: Containerfile supports only COPY and RUN instructions after FROM", ErrInvalid)
+		}
 	}
-	if !from || len(copies) == 0 {
-		return nil, fmt.Errorf("%w: Containerfile requires FROM and at least one COPY", ErrInvalid)
+	if !from || len(instructions) == 0 {
+		return nil, fmt.Errorf("%w: Containerfile requires FROM and at least one COPY or RUN instruction", ErrInvalid)
 	}
-	return copies, nil
+	return instructions, nil
 }
 
 func (in *LuaLanguageInput) validate(code string) error {
@@ -169,19 +194,19 @@ func (m Manager) configureLuaExecution(meta *revisionManifest, runnerBytes int) 
 
 func (meta *revisionManifest) prepareLuaBuilds(files map[string][]byte) error {
 	for code, runtime := range meta.LuaRuntimes {
-		copies, err := runtime.copyInstructions()
+		instructions, err := runtime.containerInstructions()
 		if err != nil {
 			return err
 		}
-		if len(copies) == 0 {
-			continue
-		}
 		total := 0
-		for _, copy := range copies {
-			file, ok := files["build/"+code+"/"+copy[0]]
+		for _, instruction := range instructions {
+			if instruction.copySource == "" {
+				continue
+			}
+			file, ok := files["build/"+code+"/"+instruction.copySource]
 			total += len(file)
 			if !ok || len(file) > 1<<20 || total > 3<<20 {
-				return fmt.Errorf("%w: invalid or missing build/%s/%s (limit 1 MiB per file, 3 MiB total)", ErrInvalid, code, copy[0])
+				return fmt.Errorf("%w: invalid or missing build/%s/%s (limit 1 MiB per file, 3 MiB total)", ErrInvalid, code, instruction.copySource)
 			}
 		}
 	}
